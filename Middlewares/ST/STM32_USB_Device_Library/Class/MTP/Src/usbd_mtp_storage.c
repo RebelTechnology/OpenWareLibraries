@@ -22,8 +22,6 @@
 /* Private typedef -----------------------------------------------------------*/
 /* Private define ------------------------------------------------------------*/
 /* Private macro -------------------------------------------------------------*/
-extern uint8_t MTPInEpAdd;
-extern uint8_t MTPOutEpAdd;
 
 /* Private variables ---------------------------------------------------------*/
 static MTP_DataLengthTypeDef MTP_DataLength;
@@ -48,16 +46,12 @@ static uint8_t USBD_MTP_STORAGE_SendData(USBD_HandleTypeDef  *pdev, uint8_t *buf
 uint8_t USBD_MTP_STORAGE_Init(USBD_HandleTypeDef  *pdev)
 {
   USBD_MTP_HandleTypeDef  *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
-#ifdef USE_USBD_COMPOSITE
-  /* Get the Endpoints addresses allocated for this class instance */
-  MTPOutEpAdd = USBD_CoreGetEPAdd(pdev, USBD_EP_OUT, USBD_EP_TYPE_BULK, (uint8_t)pdev->classId);
-#endif /* USE_USBD_COMPOSITE */
 
   /* Initialize the HW layyer of the file system */
   (void)((USBD_MTP_ItfTypeDef *)pdev->pUserData[pdev->classId])->Init();
 
   /* Prepare EP to Receive First Operation */
-  (void)USBD_LL_PrepareReceive(pdev, MTPOutEpAdd, (uint8_t *)&hmtp->rx_buff,
+  (void)USBD_LL_PrepareReceive(pdev, hmtp->out_ep, (uint8_t *)&hmtp->rx_buff,
                                hmtp->MaxPcktLen);
 
   return (uint8_t)USBD_OK;
@@ -95,9 +89,18 @@ uint8_t USBD_MTP_STORAGE_ReadData(USBD_HandleTypeDef  *pdev)
 {
   USBD_MTP_HandleTypeDef  *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
   uint32_t *data_buff;
+  uint32_t buffer_size;
 
   /* Get the data buffer pointer from the low layer interface */
   data_buff = ((USBD_MTP_ItfTypeDef *)pdev->pUserData[pdev->classId])->ScratchBuff;
+
+  /* Get Data Buffer Size */
+  buffer_size = ((USBD_MTP_ItfTypeDef *)pdev->pUserData[pdev->classId])->ScratchBuffSze;
+
+  if ((data_buff == NULL) || (buffer_size < MTP_CONT_HEADER_SIZE))
+  {
+    return (uint8_t)USBD_FAIL;
+  }
 
   switch (ReadDataStatus)
   {
@@ -105,16 +108,19 @@ uint8_t USBD_MTP_STORAGE_ReadData(USBD_HandleTypeDef  *pdev)
       /* Reset the data length */
       MTP_DataLength.temp_length = 0U;
 
-      /* Perform the low layer read operation on the scratch buffer */
-      (void)((USBD_MTP_ItfTypeDef *)pdev->pUserData[pdev->classId])->ReadData(hmtp->OperationsContainer.Param1,
-                                                                              (uint8_t *)data_buff, &MTP_DataLength);
-
       /* Add the container header to the data buffer */
       (void)USBD_memcpy((uint8_t *)data_buff, (uint8_t *)&hmtp->GenericContainer, MTP_CONT_HEADER_SIZE);
 
+      /* Perform the low layer read operation on the scratch buffer
+       * first packet expected data length: MPS - MTP_CONT_HEADER_SIZE
+       */
+      (void)((USBD_MTP_ItfTypeDef *)pdev->pUserData[pdev->classId])->ReadData(hmtp->OperationsContainer.Param1,
+                                                                              (uint8_t *)data_buff +
+                                                                              MTP_CONT_HEADER_SIZE, &MTP_DataLength);
+
       /* Start USB data transmission to the host */
       (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)data_buff,
-                                      MTP_DataLength.readbytes + MTP_CONT_HEADER_SIZE);
+                                      MIN((MTP_DataLength.readbytes + MTP_CONT_HEADER_SIZE), buffer_size));
 
       /* Check if this will be the last packet to send ? */
       if (MTP_DataLength.readbytes < ((uint32_t)hmtp->MaxPcktLen - MTP_CONT_HEADER_SIZE))
@@ -138,22 +144,43 @@ uint8_t USBD_MTP_STORAGE_ReadData(USBD_HandleTypeDef  *pdev)
       if (MTP_DataLength.temp_length == MTP_DataLength.totallen)
       {
         /* Start USB data transmission to the host */
-        (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)data_buff, MTP_DataLength.readbytes);
+        (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)data_buff, MIN(MTP_DataLength.readbytes, buffer_size));
 
-        /* Move to response phase */
-        hmtp->MTP_ResponsePhase = MTP_RESPONSE_PHASE;
+        if (((MTP_DataLength.totallen + MTP_CONT_HEADER_SIZE) % hmtp->MaxPcktLen) == 0U)
+        {
+          /* Send ZLP Packet */
+          ReadDataStatus = READ_SEND_ZLP_DATA;
+        }
+        else
+        {
+          /* Move to response phase */
+          hmtp->MTP_ResponsePhase = MTP_RESPONSE_PHASE;
 
-        /* Reset the stat machine */
-        ReadDataStatus = READ_FIRST_DATA;
+          /* Reset the state machine */
+          ReadDataStatus = READ_FIRST_DATA;
+        }
       }
       else
       {
         /* Start USB data transmission to the host */
-        (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)data_buff, MTP_DataLength.readbytes);
+        (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)data_buff, MIN(MTP_DataLength.readbytes, buffer_size));
 
         /* Keep the state machine into sending next packet of data */
         ReadDataStatus = READ_REST_OF_DATA;
       }
+      break;
+
+    case READ_SEND_ZLP_DATA:
+
+      /* Send ZLP to the host */
+      (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)data_buff, 0U);
+
+      /* Move to response phase */
+      hmtp->MTP_ResponsePhase = MTP_RESPONSE_PHASE;
+
+      /* Reset the state machine */
+      ReadDataStatus = READ_FIRST_DATA;
+
       break;
 
     default:
@@ -176,7 +203,8 @@ uint8_t USBD_MTP_STORAGE_SendContainer(USBD_HandleTypeDef  *pdev, MTP_CONTAINER_
   {
     case DATA_TYPE:
       /* send header + data : hmtp->ResponseLength = header size + data size */
-      (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)&hmtp->GenericContainer, hmtp->ResponseLength);
+      (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)&hmtp->GenericContainer, MIN(sizeof(MTP_GenericContainerTypeDef),
+                                                                                    hmtp->ResponseLength));
       break;
     case REP_TYPE:
       /* send header without data */
@@ -185,7 +213,8 @@ uint8_t USBD_MTP_STORAGE_SendContainer(USBD_HandleTypeDef  *pdev, MTP_CONTAINER_
       hmtp->GenericContainer.length = hmtp->ResponseLength;
       hmtp->GenericContainer.type = MTP_CONT_TYPE_RESPONSE;
 
-      (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)&hmtp->GenericContainer, hmtp->ResponseLength);
+      (void)USBD_MTP_STORAGE_SendData(pdev, (uint8_t *)&hmtp->GenericContainer, MIN(sizeof(MTP_GenericContainerTypeDef),
+                                                                                    hmtp->ResponseLength));
       break;
     default:
       break;
@@ -203,11 +232,13 @@ uint8_t USBD_MTP_STORAGE_ReceiveOpt(USBD_HandleTypeDef  *pdev)
 {
   USBD_MTP_HandleTypeDef  *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
   uint32_t *pMsgBuffer;
-#ifdef USE_USBD_COMPOSITE
-  /* Get the Endpoints addresses allocated for this class instance */
-  MTPOutEpAdd = USBD_CoreGetEPAdd(pdev, USBD_EP_OUT, USBD_EP_TYPE_BULK, (uint8_t)pdev->classId);
-#endif /* USE_USBD_COMPOSITE */
-  MTP_DataLength.rx_length = USBD_GetRxCount(pdev, MTPOutEpAdd);
+
+  if (hmtp == NULL)
+  {
+    return (uint8_t)USBD_EMEM;
+  }
+
+  MTP_DataLength.rx_length = USBD_GetRxCount(pdev, hmtp->out_ep);
 
   switch (hmtp->RECEIVE_DATA_STATUS)
   {
@@ -216,19 +247,52 @@ uint8_t USBD_MTP_STORAGE_ReceiveOpt(USBD_HandleTypeDef  *pdev)
       break;
 
     case RECEIVE_FIRST_DATA:
+      if (MTP_DataLength.rx_length < MTP_CONT_HEADER_SIZE)
+      {
+        USBD_ErrLog("MTP: truncated DATA container header");
+        return (uint8_t)USBD_FAIL;
+      }
+
       /* Expected Data Length Packet Received */
       pMsgBuffer = (uint32_t *) &hmtp->OperationsContainer;
 
       /* Fill hmtp->OperationsContainer Data Buffer from USB Buffer */
-      (void)USBD_MTP_STORAGE_ReceiveContainer(pdev, pMsgBuffer, MTP_DataLength.rx_length);
+      if (USBD_MTP_STORAGE_ReceiveContainer(pdev, pMsgBuffer, MTP_DataLength.rx_length) != (uint8_t)USBD_OK)
+      {
+        return (uint8_t)USBD_FAIL;
+      }
+
+      if ((hmtp->OperationsContainer.length < MTP_CONT_HEADER_SIZE) ||
+          (MTP_DataLength.rx_length > hmtp->OperationsContainer.length))
+      {
+        USBD_ErrLog("MTP: invalid DATA container length");
+        return (uint8_t)USBD_FAIL;
+      }
       break;
 
     default:
+      if (MTP_DataLength.rx_length < MTP_CONT_HEADER_SIZE)
+      {
+        USBD_ErrLog("MTP: truncated operation container header");
+        return (uint8_t)USBD_FAIL;
+      }
+
       /* Expected Data Length Packet Received */
       pMsgBuffer = (uint32_t *) &hmtp->OperationsContainer;
 
       /* Fill hmtp->OperationsContainer Data Buffer from USB Buffer */
-      (void)USBD_MTP_STORAGE_ReceiveContainer(pdev, pMsgBuffer, MTP_DataLength.rx_length);
+      if (USBD_MTP_STORAGE_ReceiveContainer(pdev, pMsgBuffer, MTP_DataLength.rx_length) != (uint8_t)USBD_OK)
+      {
+        return (uint8_t)USBD_FAIL;
+      }
+
+      /* Every command opens a transaction: its ID is the one the DATA container and the response must carry.
+         MTP_ResponsePhase is not used here, it keeps its last value after an OUT transaction completes. */
+      if (hmtp->OperationsContainer.type == MTP_CONT_TYPE_COMMAND)
+      {
+        hmtp->active_transaction_id = hmtp->OperationsContainer.trans_id;
+      }
+
       (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
       break;
 
@@ -245,7 +309,13 @@ uint8_t USBD_MTP_STORAGE_ReceiveOpt(USBD_HandleTypeDef  *pdev)
   */
 uint8_t USBD_MTP_STORAGE_ReceiveData(USBD_HandleTypeDef  *pdev)
 {
-  USBD_MTP_HandleTypeDef  *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
+  USBD_MTP_HandleTypeDef *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
+
+  if (hmtp == NULL)
+  {
+    return (uint8_t)USBD_EMEM;
+  }
+
   switch (hmtp->RECEIVE_DATA_STATUS)
   {
     case RECEIVE_COMMAND_DATA :
@@ -259,31 +329,90 @@ uint8_t USBD_MTP_STORAGE_ReceiveData(USBD_HandleTypeDef  *pdev)
       break;
 
     case RECEIVE_FIRST_DATA :
-      if (hmtp->OperationsContainer.type == MTP_CONT_TYPE_DATA)
+      if ((hmtp->OperationsContainer.type != MTP_CONT_TYPE_DATA) ||
+          (MTP_DataLength.rx_length < MTP_CONT_HEADER_SIZE) ||
+          (hmtp->OperationsContainer.length < MTP_CONT_HEADER_SIZE) ||
+          (MTP_DataLength.rx_length > hmtp->OperationsContainer.length) ||
+          (hmtp->OperationsContainer.trans_id != hmtp->active_transaction_id))
       {
-        MTP_DataLength.totallen = hmtp->OperationsContainer.length;
-        MTP_DataLength.temp_length = MTP_DataLength.rx_length;
-        MTP_DataLength.rx_length = MTP_DataLength.temp_length - MTP_CONT_HEADER_SIZE;
+        USBD_ErrLog("MTP: invalid or truncated DATA container");
+        return (uint8_t)USBD_FAIL;
+      }
+
+      MTP_DataLength.totallen = hmtp->OperationsContainer.length;
+      MTP_DataLength.temp_length = MTP_DataLength.rx_length;
+
+      if ((MTP_DataLength.totallen != 0xFFFFFFFFU) &&
+          (MTP_DataLength.temp_length < hmtp->MaxPcktLen) &&
+          (MTP_DataLength.temp_length != MTP_DataLength.totallen))
+      {
+        USBD_ErrLog("MTP: DATA terminated before the declared container length");
+        return (uint8_t)USBD_FAIL;
+      }
+
+      MTP_DataLength.rx_length = MTP_DataLength.temp_length - MTP_CONT_HEADER_SIZE;
+      (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
+
+      if ((MTP_DataLength.totallen == 0xFFFFFFFFU) &&
+          (MTP_DataLength.temp_length < hmtp->MaxPcktLen))
+      {
+        hmtp->RECEIVE_DATA_STATUS = SEND_RESPONSE;
+        (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
+        (void)USBD_MTP_STORAGE_SendContainer(pdev, DATA_TYPE);
+      }
+      else if (MTP_DataLength.temp_length == MTP_DataLength.totallen)
+      {
+        hmtp->RECEIVE_DATA_STATUS = SEND_RESPONSE;
         (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
 
-        if (MTP_DataLength.temp_length < hmtp->MaxPcktLen) /* we received all data, we don't need to go to next state */
-        {
-          hmtp->RECEIVE_DATA_STATUS = SEND_RESPONSE;
-          (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
-
-          /* send response header after receiving all data successfully */
-          (void)USBD_MTP_STORAGE_SendContainer(pdev, DATA_TYPE);
-        }
+        /* Send the response after receiving the complete declared container. */
+        (void)USBD_MTP_STORAGE_SendContainer(pdev, DATA_TYPE);
       }
 
       break;
 
     case RECEIVE_REST_OF_DATA :
-      MTP_DataLength.prv_len = MTP_DataLength.temp_length - MTP_CONT_HEADER_SIZE;
-      (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
-      MTP_DataLength.temp_length = MTP_DataLength.temp_length + MTP_DataLength.rx_length;
+      /* 0xFFFFFFFF marks an unknown-size PTP data phase, terminated by a short packet or ZLP. */
+      if ((MTP_DataLength.totallen != 0xFFFFFFFFU) &&
+          ((MTP_DataLength.temp_length > MTP_DataLength.totallen) ||
+           (MTP_DataLength.rx_length > (MTP_DataLength.totallen - MTP_DataLength.temp_length))))
+      {
+        USBD_ErrLog("MTP: DATA exceeds the declared container length");
+        return (uint8_t)USBD_FAIL;
+      }
 
-      if (MTP_DataLength.temp_length == MTP_DataLength.totallen) /* we received all data*/
+      /* A short packet ends the transfer: it must complete the declared container */
+      if ((MTP_DataLength.totallen != 0xFFFFFFFFU) &&
+          (MTP_DataLength.rx_length < hmtp->MaxPcktLen) &&
+          (MTP_DataLength.rx_length != (MTP_DataLength.totallen - MTP_DataLength.temp_length)))
+      {
+        USBD_ErrLog("MTP: DATA terminated before the declared container length");
+        return (uint8_t)USBD_FAIL;
+      }
+
+      if ((MTP_DataLength.totallen == 0xFFFFFFFFU) &&
+          (MTP_DataLength.rx_length > (0xFFFFFFFFU - MTP_DataLength.temp_length)))
+      {
+        USBD_ErrLog("MTP: DATA length overflows the accumulated transfer length");
+        return (uint8_t)USBD_FAIL;
+      }
+
+      if (MTP_DataLength.rx_length != 0U)
+      {
+        MTP_DataLength.prv_len = MTP_DataLength.temp_length - MTP_CONT_HEADER_SIZE;
+        (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
+        MTP_DataLength.temp_length += MTP_DataLength.rx_length;
+      }
+
+      if ((MTP_DataLength.totallen == 0xFFFFFFFFU) &&
+          (MTP_DataLength.rx_length < hmtp->MaxPcktLen))
+      {
+        hmtp->RECEIVE_DATA_STATUS = SEND_RESPONSE;
+        (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
+        (void)USBD_MTP_STORAGE_SendContainer(pdev, DATA_TYPE);
+      }
+      else if ((MTP_DataLength.totallen != 0xFFFFFFFFU) &&
+               (MTP_DataLength.temp_length == MTP_DataLength.totallen))
       {
         hmtp->RECEIVE_DATA_STATUS = SEND_RESPONSE;
         (void)USBD_MTP_STORAGE_DecodeOperations(pdev);
@@ -410,15 +539,31 @@ static uint8_t USBD_MTP_STORAGE_DecodeOperations(USBD_HandleTypeDef  *pdev)
 static uint8_t USBD_MTP_STORAGE_ReceiveContainer(USBD_HandleTypeDef  *pdev,
                                                  uint32_t *pDst, uint32_t len)
 {
-  USBD_MTP_HandleTypeDef  *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
+  USBD_MTP_HandleTypeDef *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
   uint32_t Counter;
   uint32_t *pdst = pDst;
 
-  for (Counter = 0; Counter < len; Counter++)
+  if ((hmtp == NULL) || (pDst == NULL) ||
+      (len < MTP_CONT_HEADER_SIZE) || (len > MTP_MEDIA_PACKET))
+  {
+    return (uint8_t)USBD_FAIL;
+  }
+
+  /* Convert byte count to uint32_t element count */
+  len = len / sizeof(uint32_t);
+
+  /* Clamp copy length to the size of OperationsContainer */
+  if (len > (sizeof(MTP_OperationsTypeDef) / sizeof(uint32_t)))
+  {
+    len = (sizeof(MTP_OperationsTypeDef) / sizeof(uint32_t));
+  }
+
+  for (Counter = 0U; Counter < len; Counter++)
   {
     *pdst = (hmtp->rx_buff[Counter]);
     pdst++;
   }
+
   return (uint8_t)USBD_OK;
 }
 
@@ -456,17 +601,16 @@ void USBD_MTP_STORAGE_Cancel(USBD_HandleTypeDef  *pdev,
   * @param  len: Data Length
   * @retval status value
   */
-static uint8_t USBD_MTP_STORAGE_SendData(USBD_HandleTypeDef  *pdev, uint8_t *buf,
-                                         uint32_t len)
+static uint8_t USBD_MTP_STORAGE_SendData(USBD_HandleTypeDef *pdev, uint8_t *buf, uint32_t len)
 {
-  USBD_MTP_HandleTypeDef  *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
-  uint32_t length = MIN(hmtp->GenericContainer.length, len);
-#ifdef USE_USBD_COMPOSITE
-  /* Get the Endpoints addresses allocated for this class instance */
-  MTPInEpAdd = USBD_CoreGetEPAdd(pdev, USBD_EP_IN, USBD_EP_TYPE_BULK, (uint8_t)pdev->classId);
-#endif /* USE_USBD_COMPOSITE */
+  USBD_MTP_HandleTypeDef *hmtp = (USBD_MTP_HandleTypeDef *)pdev->pClassDataCmsit[pdev->classId];
 
-  (void)USBD_LL_Transmit(pdev, MTPInEpAdd, buf, length);
+  if (hmtp == NULL)
+  {
+    return (uint8_t)USBD_FAIL;
+  }
+
+  (void)USBD_LL_Transmit(pdev, hmtp->in_ep, buf, len);
 
   return (uint8_t)USBD_OK;
 }
