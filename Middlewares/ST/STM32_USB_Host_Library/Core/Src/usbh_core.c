@@ -305,7 +305,11 @@ USBH_StatusTypeDef USBH_SelectInterface(USBH_HandleTypeDef *phost, uint8_t inter
 {
   USBH_StatusTypeDef status = USBH_OK;
 
-  if (interface < phost->device.CfgDesc.bNumInterfaces)
+  /* OpenWare: 'interface' is an index into CfgDesc.Itf_Desc[], which has one
+     entry per interface descriptor, including alternate settings. It can
+     therefore be >= bNumInterfaces, e.g. for a MIDI streaming interface that
+     follows audio streaming interfaces with alternate settings. */
+  if (interface < USBH_MAX_NUM_INTERFACES)
   {
     phost->device.current_interface = interface;
     USBH_UsrLog("Switching to Interface (#%d)", interface);
