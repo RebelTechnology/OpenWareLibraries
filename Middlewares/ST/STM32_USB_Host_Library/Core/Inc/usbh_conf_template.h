@@ -52,6 +52,9 @@ extern "C" {
 #define USBH_MAX_DATA_BUFFER                  0x200U
 #define USBH_DEBUG_LEVEL                      2U
 #define USBH_USE_OS                           1U
+#define USBH_IN_NAK_PROCESS                   0
+/* Object buffer size of USBH_MTP_GetObject; default 1012 bytes (one data packet) */
+#define USBH_PTP_GETOBJECT_MAX_SIZE           1012U
 
 /** @defgroup USBH_Exported_Macros
   * @{

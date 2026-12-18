@@ -100,12 +100,14 @@ static USBH_StatusTypeDef USBH_MTP_InterfaceDeInit(USBH_HandleTypeDef *phost);
 static USBH_StatusTypeDef USBH_MTP_Process(USBH_HandleTypeDef *phost);
 static USBH_StatusTypeDef USBH_MTP_ClassRequest(USBH_HandleTypeDef *phost);
 
-static uint8_t MTP_FindCtlEndpoint(USBH_HandleTypeDef *phost);
-static uint8_t MTP_FindDataOutEndpoint(USBH_HandleTypeDef *phost);
-static uint8_t MTP_FindDataInEndpoint(USBH_HandleTypeDef *phost);
+static uint8_t MTP_FindCtlEndpoint(USBH_HandleTypeDef *phost, uint8_t interface);
+static uint8_t MTP_FindDataOutEndpoint(USBH_HandleTypeDef *phost, uint8_t interface);
+static uint8_t MTP_FindDataInEndpoint(USBH_HandleTypeDef *phost, uint8_t interface);
+static void MTP_AbortTransfer(USBH_HandleTypeDef *phost);
 
 static USBH_StatusTypeDef USBH_MTP_SOFProcess(USBH_HandleTypeDef *phost);
 static USBH_StatusTypeDef USBH_MTP_Events(USBH_HandleTypeDef *phost);
+static uint16_t USBH_MTP_GetEventXferLen(MTP_HandleTypeDef *MTP_Handle);
 
 static void MTP_DecodeEvent(USBH_HandleTypeDef *phost);
 
@@ -157,15 +159,15 @@ static USBH_StatusTypeDef USBH_MTP_InterfaceInit(USBH_HandleTypeDef *phost)
     return USBH_FAIL;
   }
 
-  endpoint = MTP_FindCtlEndpoint(phost);
+  endpoint = MTP_FindCtlEndpoint(phost, interface);
   if ((endpoint == 0xFFU) || (endpoint >= USBH_MAX_NUM_ENDPOINTS))
   {
     USBH_DbgLog("Invalid Control endpoint number");
     return USBH_FAIL;
   }
 
-  phost->pActiveClass->pData = (MTP_HandleTypeDef *)USBH_malloc(sizeof(MTP_HandleTypeDef));
-  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  phost->pActiveClassData = (MTP_HandleTypeDef *)USBH_malloc(sizeof(MTP_HandleTypeDef));
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   if (MTP_Handle == NULL)
   {
@@ -189,7 +191,7 @@ static USBH_StatusTypeDef USBH_MTP_InterfaceInit(USBH_HandleTypeDef *phost)
 
   (void)USBH_LL_SetToggle(phost, MTP_Handle->NotificationPipe, 0U);
 
-  endpoint = MTP_FindDataInEndpoint(phost);
+  endpoint = MTP_FindDataInEndpoint(phost, interface);
   if ((endpoint == 0xFFU) || (endpoint >= USBH_MAX_NUM_ENDPOINTS))
   {
     USBH_DbgLog("Invalid Data IN endpoint number");
@@ -208,7 +210,7 @@ static USBH_StatusTypeDef USBH_MTP_InterfaceInit(USBH_HandleTypeDef *phost)
 
   (void)USBH_LL_SetToggle(phost, MTP_Handle->DataInPipe, 0U);
 
-  endpoint = MTP_FindDataOutEndpoint(phost);
+  endpoint = MTP_FindDataOutEndpoint(phost, interface);
   if ((endpoint == 0xFFU) || (endpoint >= USBH_MAX_NUM_ENDPOINTS))
   {
     USBH_DbgLog("Invalid Data OUT endpoint number");
@@ -237,25 +239,25 @@ static USBH_StatusTypeDef USBH_MTP_InterfaceInit(USBH_HandleTypeDef *phost)
 /**
   * @brief  Find MTP Ctl interface
   * @param  phost: Host handle
-  * @retval USBH Status
+  * @param  interface: Index of the selected MTP interface
+  * @retval Endpoint index in that interface, 0xFF if none
   */
-static uint8_t MTP_FindCtlEndpoint(USBH_HandleTypeDef *phost)
+static uint8_t MTP_FindCtlEndpoint(USBH_HandleTypeDef *phost, uint8_t interface)
 {
-  uint8_t interface, endpoint;
+  uint8_t endpoint;
 
-  for (interface = 0U; interface < USBH_MAX_NUM_INTERFACES; interface ++)
+  if (interface >= USBH_MAX_NUM_INTERFACES)
   {
-    if (phost->device.CfgDesc.Itf_Desc[interface].bInterfaceClass == USB_MTP_CLASS)
+    return 0xFFU; /* Invalid Endpoint */
+  }
+
+  for (endpoint = 0U; endpoint < USBH_MAX_NUM_ENDPOINTS; endpoint ++)
+  {
+    if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bEndpointAddress & 0x80U) != 0U) &&
+        (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize > 0U) &&
+        ((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bmAttributes & USBH_EP_INTERRUPT) == USBH_EP_INTERRUPT))
     {
-      for (endpoint = 0U; endpoint < USBH_MAX_NUM_ENDPOINTS; endpoint ++)
-      {
-        if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bEndpointAddress & 0x80U) != 0U) &&
-            (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize > 0U) &&
-            ((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bmAttributes & USBH_EP_INTERRUPT) == USBH_EP_INTERRUPT))
-        {
-          return endpoint;
-        }
-      }
+      return endpoint;
     }
   }
 
@@ -265,26 +267,28 @@ static uint8_t MTP_FindCtlEndpoint(USBH_HandleTypeDef *phost)
 /**
   * @brief  Find MTP DATA OUT interface
   * @param  phost: Host handle
-  * @retval USBH Status
+  * @param  interface: Index of the selected MTP interface
+  * @retval Endpoint index in that interface, 0xFF if none
   */
-static uint8_t MTP_FindDataOutEndpoint(USBH_HandleTypeDef *phost)
+static uint8_t MTP_FindDataOutEndpoint(USBH_HandleTypeDef *phost, uint8_t interface)
 {
-  uint8_t interface, endpoint;
+  uint8_t endpoint;
 
-  for (interface = 0U; interface < USBH_MAX_NUM_INTERFACES; interface ++)
+  if (interface >= USBH_MAX_NUM_INTERFACES)
   {
-    if (phost->device.CfgDesc.Itf_Desc[interface].bInterfaceClass == USB_MTP_CLASS)
-    {
-      for (endpoint = 0U; endpoint < USBH_MAX_NUM_ENDPOINTS; endpoint ++)
-      {
+    return 0xFFU; /* Invalid Endpoint */
+  }
 
-        if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bEndpointAddress & 0x80U) == 0U) &&
-            (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize > 0U) &&
-            ((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bmAttributes & USBH_EP_BULK) == USBH_EP_BULK))
-        {
-          return endpoint;
-        }
-      }
+  for (endpoint = 0U; endpoint < USBH_MAX_NUM_ENDPOINTS; endpoint ++)
+  {
+    if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bEndpointAddress & 0x80U) == 0U) &&
+        (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize > 0U) &&
+        /* The packet size must divide the PTP data container */
+        ((PTP_USB_BULK_HS_MAX_PACKET_LEN_WRITE %
+          (uint32_t)phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize) == 0U) &&
+        ((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bmAttributes & 0x03U) == USBH_EP_BULK))
+    {
+      return endpoint;
     }
   }
 
@@ -294,30 +298,64 @@ static uint8_t MTP_FindDataOutEndpoint(USBH_HandleTypeDef *phost)
 /**
   * @brief  Find MTP DATA IN interface
   * @param  phost: Host handle
-  * @retval USBH Status
+  * @param  interface: Index of the selected MTP interface
+  * @retval Endpoint index in that interface, 0xFF if none
   */
-static uint8_t MTP_FindDataInEndpoint(USBH_HandleTypeDef *phost)
+static uint8_t MTP_FindDataInEndpoint(USBH_HandleTypeDef *phost, uint8_t interface)
 {
-  uint8_t interface, endpoint;
+  uint8_t endpoint;
 
-  for (interface = 0U; interface < USBH_MAX_NUM_INTERFACES; interface ++)
+  if (interface >= USBH_MAX_NUM_INTERFACES)
   {
-    if (phost->device.CfgDesc.Itf_Desc[interface].bInterfaceClass == USB_MTP_CLASS)
-    {
-      for (endpoint = 0U; endpoint < USBH_MAX_NUM_ENDPOINTS; endpoint ++)
-      {
+    return 0xFFU; /* Invalid Endpoint */
+  }
 
-        if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bEndpointAddress & 0x80U) != 0U) &&
-            (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize > 0U) &&
-            ((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bmAttributes & USBH_EP_BULK) == USBH_EP_BULK))
-        {
-          return endpoint;
-        }
-      }
+  for (endpoint = 0U; endpoint < USBH_MAX_NUM_ENDPOINTS; endpoint ++)
+  {
+    if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bEndpointAddress & 0x80U) != 0U) &&
+        (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize > 0U) &&
+        /* The packet size must divide the PTP data container */
+        ((PTP_USB_BULK_HS_MAX_PACKET_LEN_READ %
+          (uint32_t)phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].wMaxPacketSize) == 0U) &&
+        ((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[endpoint].bmAttributes & 0x03U) == USBH_EP_BULK))
+    {
+      return endpoint;
     }
   }
 
   return 0xFFU; /* Invalid Endpoint */
+}
+
+/**
+  * @brief  MTP_AbortTransfer
+  * @param  phost: Host handle
+  * @retval None
+  */
+static void MTP_AbortTransfer(USBH_HandleTypeDef *phost)
+{
+  MTP_HandleTypeDef *MTP_Handle;
+
+  /* On disconnection the class is de-initialized by the core */
+  if ((phost->device.is_connected == 0U) || (phost->pActiveClass == NULL) || (phost->pActiveClassData == NULL))
+  {
+    return;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+
+  (void)USBH_ClosePipe(phost, MTP_Handle->DataInPipe);
+  (void)USBH_ClosePipe(phost, MTP_Handle->DataOutPipe);
+
+  (void)USBH_OpenPipe(phost, MTP_Handle->DataInPipe, MTP_Handle->DataInEp, phost->device.address,
+                      phost->device.speed, USB_EP_TYPE_BULK, MTP_Handle->DataInEpSize);
+  (void)USBH_OpenPipe(phost, MTP_Handle->DataOutPipe, MTP_Handle->DataOutEp, phost->device.address,
+                      phost->device.speed, USB_EP_TYPE_BULK, MTP_Handle->DataOutEpSize);
+
+  MTP_Handle->ptp.state = PTP_IDLE;
+  MTP_Handle->ptp.req_state = PTP_REQ_SEND;
+  MTP_Handle->ptp.object_ptr = NULL;
+  MTP_Handle->ptp.object_max = 0U;
+  MTP_Handle->ptp.data_discard = 0U;
 }
 
 /**
@@ -328,7 +366,7 @@ static uint8_t MTP_FindDataInEndpoint(USBH_HandleTypeDef *phost)
   */
 static USBH_StatusTypeDef USBH_MTP_InterfaceDeInit(USBH_HandleTypeDef *phost)
 {
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   if (MTP_Handle->DataOutPipe != 0U)
   {
@@ -351,10 +389,10 @@ static USBH_StatusTypeDef USBH_MTP_InterfaceDeInit(USBH_HandleTypeDef *phost)
     MTP_Handle->NotificationPipe = 0U;     /* Reset the Channel as Free */
   }
 
-  if (phost->pActiveClass->pData != NULL)
+  if (phost->pActiveClassData != NULL)
   {
-    USBH_free(phost->pActiveClass->pData);
-    phost->pActiveClass->pData = 0U;
+    USBH_free(phost->pActiveClassData);
+    phost->pActiveClassData = 0U;
   }
 
   return USBH_OK;
@@ -370,17 +408,11 @@ static USBH_StatusTypeDef USBH_MTP_InterfaceDeInit(USBH_HandleTypeDef *phost)
 static USBH_StatusTypeDef USBH_MTP_ClassRequest(USBH_HandleTypeDef *phost)
 {
 #if (USBH_USE_OS == 1U)
-  phost->os_msg = (uint32_t)USBH_STATE_CHANGED_EVENT;
-#if (osCMSIS < 0x20000U)
-  (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-  (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
+  USBH_OS_PutMessage(phost, USBH_STATE_CHANGED_EVENT, 0U, 0U);
 #else
   /* Prevent unused argument(s) compilation warning */
   UNUSED(phost);
-#endif
-
+#endif /* (USBH_USE_OS == 1U) */
   return USBH_OK;
 }
 
@@ -393,7 +425,7 @@ static USBH_StatusTypeDef USBH_MTP_ClassRequest(USBH_HandleTypeDef *phost)
 static USBH_StatusTypeDef USBH_MTP_Process(USBH_HandleTypeDef *phost)
 {
   USBH_StatusTypeDef status = USBH_BUSY;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
   uint32_t idx = 0U;
 
   switch (MTP_Handle->state)
@@ -407,13 +439,8 @@ static USBH_StatusTypeDef USBH_MTP_Process(USBH_HandleTypeDef *phost)
         MTP_Handle->state = MTP_GETDEVICEINFO;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_STATE_CHANGED_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_STATE_CHANGED_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
 
@@ -437,13 +464,8 @@ static USBH_StatusTypeDef USBH_MTP_Process(USBH_HandleTypeDef *phost)
         MTP_Handle->state = MTP_GETSTORAGEIDS;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_STATE_CHANGED_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_STATE_CHANGED_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
 
@@ -462,13 +484,8 @@ static USBH_StatusTypeDef USBH_MTP_Process(USBH_HandleTypeDef *phost)
         MTP_Handle->state = MTP_GETSTORAGEINFO;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_STATE_CHANGED_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_STATE_CHANGED_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
 
@@ -495,13 +512,8 @@ static USBH_StatusTypeDef USBH_MTP_Process(USBH_HandleTypeDef *phost)
         }
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_STATE_CHANGED_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_STATE_CHANGED_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
 
@@ -510,13 +522,8 @@ static USBH_StatusTypeDef USBH_MTP_Process(USBH_HandleTypeDef *phost)
 
 #if (USBH_USE_OS == 1U)
       osDelay(10U);
-      phost->os_msg = (uint32_t)USBH_STATE_CHANGED_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_STATE_CHANGED_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
 
       status = USBH_OK;
       break;
@@ -550,7 +557,14 @@ static USBH_StatusTypeDef USBH_MTP_SOFProcess(USBH_HandleTypeDef *phost)
   */
 uint8_t USBH_MTP_IsReady(USBH_HandleTypeDef *phost)
 {
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return 0U;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   return ((uint8_t)MTP_Handle->is_ready);
 }
@@ -564,7 +578,14 @@ uint8_t USBH_MTP_IsReady(USBH_HandleTypeDef *phost)
 USBH_StatusTypeDef USBH_MTP_GetNumStorage(USBH_HandleTypeDef *phost, uint8_t *storage_num)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   if (MTP_Handle->is_ready > 0U)
   {
@@ -584,7 +605,14 @@ USBH_StatusTypeDef USBH_MTP_GetNumStorage(USBH_HandleTypeDef *phost, uint8_t *st
 USBH_StatusTypeDef USBH_MTP_SelectStorage(USBH_HandleTypeDef *phost, uint8_t storage_idx)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   if ((storage_idx < MTP_Handle->info.storids.n) && (MTP_Handle->is_ready == 1U))
   {
@@ -604,7 +632,14 @@ USBH_StatusTypeDef USBH_MTP_SelectStorage(USBH_HandleTypeDef *phost, uint8_t sto
 USBH_StatusTypeDef USBH_MTP_GetStorageInfo(USBH_HandleTypeDef *phost, uint8_t storage_idx, MTP_StorageInfoTypedef *info)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   if ((storage_idx < MTP_Handle->info.storids.n) && (MTP_Handle->is_ready == 1U))
   {
@@ -627,8 +662,17 @@ USBH_StatusTypeDef USBH_MTP_GetNumObjects(USBH_HandleTypeDef *phost,
                                           uint32_t *numobs)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
+
   if ((storage_idx < MTP_Handle->info.storids.n) && (MTP_Handle->is_ready == 1U))
   {
     while ((status = USBH_PTP_GetNumObjects(phost,
@@ -639,6 +683,7 @@ USBH_StatusTypeDef USBH_MTP_GetNumObjects(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) > 5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -660,8 +705,16 @@ USBH_StatusTypeDef USBH_MTP_GetObjectHandles(USBH_HandleTypeDef *phost,
                                              PTP_ObjectHandlesTypedef *objecthandles)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((storage_idx < MTP_Handle->info.storids.n) && (MTP_Handle->is_ready == 1U))
   {
@@ -673,6 +726,7 @@ USBH_StatusTypeDef USBH_MTP_GetObjectHandles(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) > 5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -692,8 +746,16 @@ USBH_StatusTypeDef USBH_MTP_GetObjectInfo(USBH_HandleTypeDef *phost,
                                           PTP_ObjectInfoTypedef *objectinfo)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -701,6 +763,7 @@ USBH_StatusTypeDef USBH_MTP_GetObjectInfo(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) >  5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -720,8 +783,16 @@ USBH_StatusTypeDef USBH_MTP_DeleteObject(USBH_HandleTypeDef *phost,
                                          uint32_t objectformatcode)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -729,6 +800,7 @@ USBH_StatusTypeDef USBH_MTP_DeleteObject(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) >  5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -740,8 +812,13 @@ USBH_StatusTypeDef USBH_MTP_DeleteObject(USBH_HandleTypeDef *phost,
 /**
   * @brief  USBH_MTP_GetObject
   *         Gets object
+  *         The object buffer must hold USBH_PTP_GETOBJECT_MAX_SIZE bytes
+  *         (default PTP_USB_BULK_PAYLOAD_LEN_READ): no more than that is
+  *         written. Define it to the object buffer size to receive larger
+  *         objects, or use USBH_MTP_GetPartialObject with an explicit size.
   * @param  phost: Host handle
-  * @param  dev_info: Device info structure
+  * @param  handle: Object handle
+  * @param  object: Object buffer
   * @retval USBH Status
   */
 USBH_StatusTypeDef USBH_MTP_GetObject(USBH_HandleTypeDef *phost,
@@ -749,8 +826,16 @@ USBH_StatusTypeDef USBH_MTP_GetObject(USBH_HandleTypeDef *phost,
                                       uint8_t *object)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -758,6 +843,7 @@ USBH_StatusTypeDef USBH_MTP_GetObject(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) >  5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -780,8 +866,16 @@ USBH_StatusTypeDef USBH_MTP_GetPartialObject(USBH_HandleTypeDef *phost,
                                              uint32_t *len)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -790,6 +884,7 @@ USBH_StatusTypeDef USBH_MTP_GetPartialObject(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) > 5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -811,8 +906,16 @@ USBH_StatusTypeDef USBH_MTP_GetObjectPropsSupported(USBH_HandleTypeDef *phost,
                                                     uint16_t *props)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -821,6 +924,7 @@ USBH_StatusTypeDef USBH_MTP_GetObjectPropsSupported(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) > 5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -841,8 +945,16 @@ USBH_StatusTypeDef USBH_MTP_GetObjectPropDesc(USBH_HandleTypeDef *phost,
                                               PTP_ObjectPropDescTypeDef *opd)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -850,6 +962,7 @@ USBH_StatusTypeDef USBH_MTP_GetObjectPropDesc(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) > 5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -870,8 +983,16 @@ USBH_StatusTypeDef USBH_MTP_GetObjectPropList(USBH_HandleTypeDef *phost,
                                               uint32_t *nrofprops)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -880,6 +1001,7 @@ USBH_StatusTypeDef USBH_MTP_GetObjectPropList(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) > 5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
@@ -900,8 +1022,16 @@ USBH_StatusTypeDef USBH_MTP_SendObject(USBH_HandleTypeDef *phost,
                                        uint32_t size)
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -909,11 +1039,31 @@ USBH_StatusTypeDef USBH_MTP_SendObject(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) > 5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }
   }
   return status;
+}
+
+/**
+  * @brief  USBH_MTP_GetEventXferLen
+  *         Length of the notification interrupt IN request: the endpoint
+  *         size, limited to the size of the event container
+  * @param  MTP_Handle: MTP handle
+  * @retval Length to request
+  */
+static uint16_t USBH_MTP_GetEventXferLen(MTP_HandleTypeDef *MTP_Handle)
+{
+  uint16_t len = MTP_Handle->NotificationEpSize;
+
+  if (len > sizeof(MTP_Handle->events.container))
+  {
+    len = (uint16_t)sizeof(MTP_Handle->events.container);
+  }
+
+  return len;
 }
 
 /**
@@ -924,7 +1074,7 @@ USBH_StatusTypeDef USBH_MTP_SendObject(USBH_HandleTypeDef *phost,
 static USBH_StatusTypeDef USBH_MTP_Events(USBH_HandleTypeDef *phost)
 {
   USBH_StatusTypeDef status = USBH_BUSY;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   switch (MTP_Handle->events.state)
   {
@@ -934,7 +1084,7 @@ static USBH_StatusTypeDef USBH_MTP_Events(USBH_HandleTypeDef *phost)
         MTP_Handle->events.timer = phost->Timer;
         (void)USBH_InterruptReceiveData(phost,
                                         (uint8_t *)(void *) & (MTP_Handle->events.container),
-                                        (uint8_t)MTP_Handle->NotificationEpSize,
+                                        USBH_MTP_GetEventXferLen(MTP_Handle),
                                         MTP_Handle->NotificationPipe);
 
 
@@ -953,9 +1103,8 @@ static USBH_StatusTypeDef USBH_MTP_Events(USBH_HandleTypeDef *phost)
 
         (void)USBH_InterruptReceiveData(phost,
                                         (uint8_t *)(void *) & (MTP_Handle->events.container),
-                                        (uint8_t)MTP_Handle->NotificationEpSize,
+                                        USBH_MTP_GetEventXferLen(MTP_Handle),
                                         MTP_Handle->NotificationPipe);
-
       }
       break;
 
@@ -974,7 +1123,7 @@ static USBH_StatusTypeDef USBH_MTP_Events(USBH_HandleTypeDef *phost)
   */
 static void MTP_DecodeEvent(USBH_HandleTypeDef *phost)
 {
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
+  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
 
   uint16_t code;
   uint32_t param1;
@@ -1066,8 +1215,16 @@ USBH_StatusTypeDef USBH_MTP_GetDevicePropDesc(USBH_HandleTypeDef *phost,
 
 {
   USBH_StatusTypeDef status = USBH_FAIL;
-  MTP_HandleTypeDef *MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClass->pData;
-  uint32_t timeout = phost->Timer;
+  MTP_HandleTypeDef *MTP_Handle;
+  uint32_t timeout;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MTP_Handle = (MTP_HandleTypeDef *)phost->pActiveClassData;
+  timeout = phost->Timer;
 
   if ((MTP_Handle->is_ready) != 0U)
   {
@@ -1075,6 +1232,7 @@ USBH_StatusTypeDef USBH_MTP_GetDevicePropDesc(USBH_HandleTypeDef *phost,
     {
       if (((phost->Timer - timeout) >  5000U) || (phost->device.is_connected == 0U))
       {
+        MTP_AbortTransfer(phost);
         return USBH_FAIL;
       }
     }

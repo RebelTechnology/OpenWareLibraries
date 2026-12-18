@@ -62,7 +62,6 @@ EndBSPDependencies */
   * @{
   */
 
-
 /** @defgroup USBH_MSC_CORE_Private_TypesDefinitions
   * @{
   */
@@ -73,6 +72,7 @@ EndBSPDependencies */
 /** @defgroup USBH_MSC_CORE_Private_Defines
   * @{
   */
+#define USBH_MSC_BLOCK_TIMEOUT                         10000U
 /**
   * @}
   */
@@ -84,7 +84,6 @@ EndBSPDependencies */
   * @}
   */
 
-
 /** @defgroup USBH_MSC_CORE_Private_Variables
   * @{
   */
@@ -92,22 +91,21 @@ EndBSPDependencies */
   * @}
   */
 
-
 /** @defgroup USBH_MSC_CORE_Private_FunctionPrototypes
   * @{
   */
 
 static USBH_StatusTypeDef USBH_MSC_InterfaceInit(USBH_HandleTypeDef *phost);
-
 static USBH_StatusTypeDef USBH_MSC_InterfaceDeInit(USBH_HandleTypeDef *phost);
-
 static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost);
-
 static USBH_StatusTypeDef USBH_MSC_ClassRequest(USBH_HandleTypeDef *phost);
-
 static USBH_StatusTypeDef USBH_MSC_SOFProcess(USBH_HandleTypeDef *phost);
-
 static USBH_StatusTypeDef USBH_MSC_RdWrProcess(USBH_HandleTypeDef *phost, uint8_t lun);
+static USBH_StatusTypeDef USBH_MSC_FinishRdWr(USBH_HandleTypeDef *phost, MSC_HandleTypeDef *MSC_Handle, uint8_t lun,
+                                              uint32_t length, USBH_StatusTypeDef status);
+
+static uint32_t USBH_MSC_RdWrTimeout(uint32_t length);
+static void USBH_MSC_FailTransfer(USBH_HandleTypeDef *phost, MSC_HandleTypeDef *MSC_Handle);
 
 USBH_ClassTypeDef  USBH_msc =
 {
@@ -121,25 +119,20 @@ USBH_ClassTypeDef  USBH_msc =
   NULL,
 };
 
-
 /**
   * @}
   */
-
 
 /** @defgroup USBH_MSC_CORE_Exported_Variables
   * @{
   */
-
 /**
   * @}
   */
 
-
 /** @defgroup USBH_MSC_CORE_Private_Functions
   * @{
   */
-
 
 /**
   * @brief  USBH_MSC_InterfaceInit
@@ -168,8 +161,8 @@ static USBH_StatusTypeDef USBH_MSC_InterfaceInit(USBH_HandleTypeDef *phost)
     return USBH_FAIL;
   }
 
-  phost->pActiveClass->pData = (MSC_HandleTypeDef *)USBH_malloc(sizeof(MSC_HandleTypeDef));
-  MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  phost->pActiveClassData = (MSC_HandleTypeDef *)USBH_malloc(sizeof(MSC_HandleTypeDef));
+  MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
 
   if (MSC_Handle == NULL)
   {
@@ -247,7 +240,7 @@ static USBH_StatusTypeDef USBH_MSC_InterfaceInit(USBH_HandleTypeDef *phost)
   */
 static USBH_StatusTypeDef USBH_MSC_InterfaceDeInit(USBH_HandleTypeDef *phost)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
 
   if ((MSC_Handle->OutPipe) != 0U)
   {
@@ -263,10 +256,10 @@ static USBH_StatusTypeDef USBH_MSC_InterfaceDeInit(USBH_HandleTypeDef *phost)
     MSC_Handle->InPipe = 0U;     /* Reset the Channel as Free */
   }
 
-  if ((phost->pActiveClass->pData) != NULL)
+  if ((phost->pActiveClassData) != NULL)
   {
-    USBH_free(phost->pActiveClass->pData);
-    phost->pActiveClass->pData = 0U;
+    USBH_free(phost->pActiveClassData);
+    phost->pActiveClassData = 0U;
   }
 
   return USBH_OK;
@@ -281,15 +274,16 @@ static USBH_StatusTypeDef USBH_MSC_InterfaceDeInit(USBH_HandleTypeDef *phost)
   */
 static USBH_StatusTypeDef USBH_MSC_ClassRequest(USBH_HandleTypeDef *phost)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef status = USBH_BUSY;
-  uint8_t i;
+  uint8_t lun_idx;
 
   /* Switch MSC REQ state machine */
   switch (MSC_Handle->req_state)
   {
     case MSC_REQ_IDLE:
     case MSC_REQ_GET_MAX_LUN:
+
       /* Issue GetMaxLUN request */
       status = USBH_MSC_BOT_REQ_GetMaxLUN(phost, &MSC_Handle->max_lun);
 
@@ -303,13 +297,13 @@ static USBH_StatusTypeDef USBH_MSC_ClassRequest(USBH_HandleTypeDef *phost)
 
       if (status == USBH_OK)
       {
-        MSC_Handle->max_lun = (MSC_Handle->max_lun > MAX_SUPPORTED_LUN) ? MAX_SUPPORTED_LUN : (MSC_Handle->max_lun + 1U);
+        MSC_Handle->max_lun = (MSC_Handle->max_lun >= MAX_SUPPORTED_LUN) ? MAX_SUPPORTED_LUN : (MSC_Handle->max_lun + 1U);
         USBH_UsrLog("Number of supported LUN: %d", MSC_Handle->max_lun);
 
-        for (i = 0U; i < MSC_Handle->max_lun; i++)
+        for (lun_idx = 0U; lun_idx < MSC_Handle->max_lun; lun_idx++)
         {
-          MSC_Handle->unit[i].prev_ready_state = USBH_FAIL;
-          MSC_Handle->unit[i].state_changed = 0U;
+          MSC_Handle->unit[lun_idx].prev_ready_state = USBH_FAIL;
+          MSC_Handle->unit[lun_idx].state_changed = 0U;
         }
       }
       break;
@@ -337,10 +331,22 @@ static USBH_StatusTypeDef USBH_MSC_ClassRequest(USBH_HandleTypeDef *phost)
   */
 static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  MSC_HandleTypeDef *MSC_Handle;
   USBH_StatusTypeDef error = USBH_BUSY;
   USBH_StatusTypeDef scsi_status = USBH_BUSY;
   USBH_StatusTypeDef ready_status = USBH_BUSY;
+
+  if (phost == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MSC_Handle = (MSC_HandleTypeDef *)phost->pActiveClassData;
+
+  if ((phost->device.PortEnabled == 0U) || (MSC_Handle == NULL))
+  {
+    return USBH_FAIL;
+  }
 
   switch (MSC_Handle->state)
   {
@@ -348,8 +354,8 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
 
       if (MSC_Handle->current_lun < MSC_Handle->max_lun)
       {
-
         MSC_Handle->unit[MSC_Handle->current_lun].error = MSC_NOT_READY;
+
         /* Switch MSC REQ state machine */
         switch (MSC_Handle->unit[MSC_Handle->current_lun].state)
         {
@@ -369,7 +375,7 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
               USBH_UsrLog("Inquiry Version : %s", MSC_Handle->unit[MSC_Handle->current_lun].inquiry.revision_id);
               MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_TEST_UNIT_READY;
             }
-            if (scsi_status == USBH_FAIL)
+            else if (scsi_status == USBH_FAIL)
             {
               MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_REQUEST_SENSE;
             }
@@ -377,7 +383,7 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
             {
               if (scsi_status == USBH_UNRECOVERED_ERROR)
               {
-                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_IDLE;
+                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_UNRECOVERED_ERROR;
                 MSC_Handle->unit[MSC_Handle->current_lun].error = MSC_ERROR;
               }
             }
@@ -401,7 +407,7 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
               MSC_Handle->unit[MSC_Handle->current_lun].error = MSC_OK;
               MSC_Handle->unit[MSC_Handle->current_lun].prev_ready_state = USBH_OK;
             }
-            if (ready_status == USBH_FAIL)
+            else if (ready_status == USBH_FAIL)
             {
               /* Media not ready, so try to check again during 10s */
               if (MSC_Handle->unit[MSC_Handle->current_lun].prev_ready_state != USBH_FAIL)
@@ -421,7 +427,7 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
             {
               if (ready_status == USBH_UNRECOVERED_ERROR)
               {
-                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_IDLE;
+                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_UNRECOVERED_ERROR;
                 MSC_Handle->unit[MSC_Handle->current_lun].error = MSC_ERROR;
               }
             }
@@ -452,14 +458,15 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
             {
               if (scsi_status == USBH_UNRECOVERED_ERROR)
               {
-                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_IDLE;
+                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_UNRECOVERED_ERROR;
                 MSC_Handle->unit[MSC_Handle->current_lun].error = MSC_ERROR;
               }
             }
             break;
 
           case MSC_REQUEST_SENSE:
-            scsi_status = USBH_MSC_SCSI_RequestSense(phost, (uint8_t)MSC_Handle->current_lun, &MSC_Handle->unit[MSC_Handle->current_lun].sense);
+            scsi_status = USBH_MSC_SCSI_RequestSense(phost, (uint8_t)MSC_Handle->current_lun,
+                                                     &MSC_Handle->unit[MSC_Handle->current_lun].sense);
 
             if (scsi_status == USBH_OK)
             {
@@ -480,16 +487,17 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
               MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_IDLE;
               MSC_Handle->current_lun++;
             }
-            if (scsi_status == USBH_FAIL)
+            else if (scsi_status == USBH_FAIL)
             {
               USBH_UsrLog("MSC Device NOT ready");
               MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_UNRECOVERED_ERROR;
+              MSC_Handle->unit[MSC_Handle->current_lun].error = MSC_ERROR;
             }
             else
             {
               if (scsi_status == USBH_UNRECOVERED_ERROR)
               {
-                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_IDLE;
+                MSC_Handle->unit[MSC_Handle->current_lun].state = MSC_UNRECOVERED_ERROR;
                 MSC_Handle->unit[MSC_Handle->current_lun].error = MSC_ERROR;
               }
             }
@@ -504,29 +512,44 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
         }
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else
       {
         MSC_Handle->current_lun = 0U;
-        MSC_Handle->state = MSC_IDLE;
+        MSC_Handle->state = MSC_USER_NOTIFY;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
-        phost->pUser(phost, HOST_USER_CLASS_ACTIVE);
+        USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
+      break;
+
+    case MSC_USER_NOTIFY:
+      if (MSC_Handle->lun < MSC_Handle->max_lun)
+      {
+        MSC_Handle->current_lun = MSC_Handle->lun;
+        if (MSC_Handle->unit[MSC_Handle->current_lun].error == MSC_OK)
+        {
+          phost->pUser(phost, HOST_USER_CLASS_ACTIVE);
+        }
+        else
+        {
+          phost->pUser(phost, HOST_USER_UNRECOVERED_ERROR);
+        }
+
+        MSC_Handle->lun++;
+      }
+      else
+      {
+        MSC_Handle->lun = 0U;
+        MSC_Handle->state = MSC_IDLE;
+      }
+
+#if (USBH_USE_OS == 1U)
+      USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     case MSC_IDLE:
@@ -536,6 +559,7 @@ static USBH_StatusTypeDef USBH_MSC_Process(USBH_HandleTypeDef *phost)
     default:
       break;
   }
+
   return error;
 }
 
@@ -562,14 +586,25 @@ static USBH_StatusTypeDef USBH_MSC_SOFProcess(USBH_HandleTypeDef *phost)
   */
 static USBH_StatusTypeDef USBH_MSC_RdWrProcess(USBH_HandleTypeDef *phost, uint8_t lun)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  MSC_HandleTypeDef *MSC_Handle;
   USBH_StatusTypeDef error = USBH_BUSY;
   USBH_StatusTypeDef scsi_status = USBH_BUSY;
+
+  if (phost == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
+
+  if ((phost->device.PortEnabled == 0U) || (MSC_Handle == NULL))
+  {
+    return USBH_FAIL;
+  }
 
   /* Switch MSC REQ state machine */
   switch (MSC_Handle->unit[lun].state)
   {
-
     case MSC_READ:
       scsi_status = USBH_MSC_SCSI_Read(phost, lun, 0U, NULL, 0U);
 
@@ -592,13 +627,8 @@ static USBH_StatusTypeDef USBH_MSC_RdWrProcess(USBH_HandleTypeDef *phost, uint8_
       }
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     case MSC_WRITE:
@@ -623,13 +653,8 @@ static USBH_StatusTypeDef USBH_MSC_RdWrProcess(USBH_HandleTypeDef *phost, uint8_
       }
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     case MSC_REQUEST_SENSE:
@@ -645,7 +670,7 @@ static USBH_StatusTypeDef USBH_MSC_RdWrProcess(USBH_HandleTypeDef *phost, uint8_
 
         error = USBH_FAIL;
       }
-      if (scsi_status == USBH_FAIL)
+      else if (scsi_status == USBH_FAIL)
       {
         USBH_UsrLog("MSC Device NOT ready");
       }
@@ -659,13 +684,8 @@ static USBH_StatusTypeDef USBH_MSC_RdWrProcess(USBH_HandleTypeDef *phost, uint8_
       }
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     default:
@@ -683,16 +703,17 @@ static USBH_StatusTypeDef USBH_MSC_RdWrProcess(USBH_HandleTypeDef *phost, uint8_
   */
 uint8_t USBH_MSC_IsReady(USBH_HandleTypeDef *phost)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
-  uint8_t res;
+  MSC_HandleTypeDef *MSC_Handle;
+  uint8_t res = 0U;
 
-  if ((phost->gState == HOST_CLASS) && (MSC_Handle->state == MSC_IDLE))
+  if (phost->pActiveClass != NULL)
   {
-    res = 1U;
-  }
-  else
-  {
-    res = 0U;
+    MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
+
+    if ((phost->gState == HOST_CLASS) && (MSC_Handle->state == MSC_IDLE))
+    {
+      res = 1U;
+    }
   }
 
   return res;
@@ -706,11 +727,16 @@ uint8_t USBH_MSC_IsReady(USBH_HandleTypeDef *phost)
   */
 uint8_t USBH_MSC_GetMaxLUN(USBH_HandleTypeDef *phost)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  MSC_HandleTypeDef *MSC_Handle;
 
-  if ((phost->gState == HOST_CLASS) && (MSC_Handle->state == MSC_IDLE))
+  if (phost->pActiveClass != NULL)
   {
-    return (uint8_t)MSC_Handle->max_lun;
+    MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
+
+    if ((phost->gState == HOST_CLASS) && (MSC_Handle->state == MSC_IDLE))
+    {
+      return (uint8_t)MSC_Handle->max_lun;
+    }
   }
 
   return 0xFFU;
@@ -725,16 +751,25 @@ uint8_t USBH_MSC_GetMaxLUN(USBH_HandleTypeDef *phost)
   */
 uint8_t USBH_MSC_UnitIsReady(USBH_HandleTypeDef *phost, uint8_t lun)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
-  uint8_t res;
+  MSC_HandleTypeDef *MSC_Handle;
+  uint8_t res = 0U;
 
-  if ((phost->gState == HOST_CLASS) && (MSC_Handle->unit[lun].error == MSC_OK))
+  if (phost->pActiveClass != NULL)
   {
-    res = 1U;
-  }
-  else
-  {
-    res = 0U;
+    MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
+
+    if (lun >= MSC_Handle->max_lun)
+    {
+      return res;
+    }
+
+    /* Store the current lun */
+    MSC_Handle->current_lun = lun;
+
+    if ((phost->gState == HOST_CLASS) && (MSC_Handle->unit[lun].error == MSC_OK))
+    {
+      res = 1U;
+    }
   }
 
   return res;
@@ -749,16 +784,122 @@ uint8_t USBH_MSC_UnitIsReady(USBH_HandleTypeDef *phost, uint8_t lun)
   */
 USBH_StatusTypeDef USBH_MSC_GetLUNInfo(USBH_HandleTypeDef *phost, uint8_t lun, MSC_LUNTypeDef *info)
 {
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
-  if (phost->gState == HOST_CLASS)
+  MSC_HandleTypeDef *MSC_Handle;
+
+  if (phost->pActiveClass != NULL)
   {
-    (void)USBH_memcpy(info, &MSC_Handle->unit[lun], sizeof(MSC_LUNTypeDef));
-    return USBH_OK;
+    MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
+
+    if (lun >= MSC_Handle->max_lun)
+    {
+      return USBH_FAIL;
+    }
+
+    /* Store the current lun */
+    MSC_Handle->current_lun = lun;
+
+    if (phost->gState == HOST_CLASS)
+    {
+      (void)USBH_memcpy(info, &MSC_Handle->unit[lun], sizeof(MSC_LUNTypeDef));
+      return USBH_OK;
+    }
   }
-  else
+
+  return USBH_FAIL;
+}
+
+/**
+  * @brief  USBH_MSC_RdWrTimeout
+  *         Return the time allowed for a read/write of length blocks,
+  *         saturated below UINT32_MAX so the strict elapsed-time check can
+  *         expire. A request without data still gets the time of one block.
+  * @param  length: number of blocks
+  * @retval timeout in ms
+  */
+static uint32_t USBH_MSC_RdWrTimeout(uint32_t length)
+{
+  if (length == 0U)
   {
-    return USBH_FAIL;
+    return USBH_MSC_BLOCK_TIMEOUT;
   }
+
+  if (length > (0xFFFFFFFFU / USBH_MSC_BLOCK_TIMEOUT))
+  {
+    return 0xFFFFFFFEU;
+  }
+
+  return USBH_MSC_BLOCK_TIMEOUT * length;
+}
+
+/**
+  * @brief  USBH_MSC_FailTransfer
+  *         Fail safe after a transfer timeout.
+  * @param  phost: Host handle
+  * @param  MSC_Handle: MSC handle
+  * @retval None
+  */
+static void USBH_MSC_FailTransfer(USBH_HandleTypeDef *phost, MSC_HandleTypeDef *MSC_Handle)
+{
+  uint8_t lun;
+
+  (void)USBH_LL_ClosePipe(phost, MSC_Handle->InPipe);
+  (void)USBH_LL_ClosePipe(phost, MSC_Handle->OutPipe);
+
+  MSC_Handle->hbot.cmd_state = BOT_CMD_IDLE;
+  MSC_Handle->hbot.state = BOT_UNRECOVERED_ERROR;
+  MSC_Handle->hbot.pbuf = NULL;
+
+  for (lun = 0U; lun < MSC_Handle->max_lun; lun++)
+  {
+    MSC_Handle->unit[lun].state = MSC_UNRECOVERED_ERROR;
+    MSC_Handle->unit[lun].error = MSC_ERROR;
+  }
+
+  USBH_ErrLog("MSC transfer timeout: device refused until it is enumerated again");
+}
+
+/**
+  * @brief  USBH_MSC_FinishRdWr
+  *         Complete a read/write whose SCSI command has just been started.
+  * @param  phost: Host handle
+  * @param  MSC_Handle: MSC handle
+  * @param  lun: logical Unit Number
+  * @param  length: number of blocks of the command
+  * @param  status: status returned when the SCSI command was started
+  * @retval USBH Status
+  */
+static USBH_StatusTypeDef USBH_MSC_FinishRdWr(USBH_HandleTypeDef *phost, MSC_HandleTypeDef *MSC_Handle, uint8_t lun,
+                                              uint32_t length, USBH_StatusTypeDef status)
+{
+  uint32_t start;
+
+  if (status != USBH_BUSY)
+  {
+    /* The command was rejected before it reached the bus */
+    MSC_Handle->unit[lun].state = (status == USBH_UNRECOVERED_ERROR) ? MSC_UNRECOVERED_ERROR : MSC_IDLE;
+    return status;
+  }
+
+  start = phost->Timer;
+  status = USBH_MSC_RdWrProcess(phost, lun);
+
+  while (status == USBH_BUSY)
+  {
+    if (phost->device.PortEnabled == 0U)
+    {
+      return USBH_FAIL;
+    }
+
+    if ((phost->Timer - start) > USBH_MSC_RdWrTimeout(length))
+    {
+      USBH_MSC_FailTransfer(phost, MSC_Handle);
+      return USBH_FAIL;
+    }
+
+    status = USBH_MSC_RdWrProcess(phost, lun);
+  }
+
+  return status;
 }
 
 /**
@@ -777,35 +918,37 @@ USBH_StatusTypeDef USBH_MSC_Read(USBH_HandleTypeDef *phost,
                                  uint8_t *pbuf,
                                  uint32_t length)
 {
-  uint32_t timeout;
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  USBH_StatusTypeDef status;
+  MSC_HandleTypeDef *MSC_Handle;
 
-  if ((phost->device.is_connected == 0U) ||
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
+
+  if (lun >= MSC_Handle->max_lun)
+  {
+    return USBH_FAIL;
+  }
+
+  if ((phost->device.PortEnabled == 0U) ||
       (phost->gState != HOST_CLASS) ||
-      (MSC_Handle->unit[lun].state != MSC_IDLE))
+      (MSC_Handle->unit[lun].state != MSC_IDLE) ||
+      (MSC_Handle->hbot.cmd_state != BOT_CMD_SEND) ||
+      (MSC_Handle->hbot.state != BOT_SEND_CBW))
   {
     return  USBH_FAIL;
   }
 
-  MSC_Handle->state = MSC_READ;
+  /* Store the current lun */
+  MSC_Handle->current_lun = lun;
   MSC_Handle->unit[lun].state = MSC_READ;
-  MSC_Handle->rw_lun = lun;
 
-  (void)USBH_MSC_SCSI_Read(phost, lun, address, pbuf, length);
+  status = USBH_MSC_SCSI_Read(phost, lun, address, pbuf, length);
 
-  timeout = phost->Timer;
-
-  while (USBH_MSC_RdWrProcess(phost, lun) == USBH_BUSY)
-  {
-    if (((phost->Timer - timeout) > (10000U * length)) || (phost->device.is_connected == 0U))
-    {
-      MSC_Handle->state = MSC_IDLE;
-      return USBH_FAIL;
-    }
-  }
-  MSC_Handle->state = MSC_IDLE;
-
-  return USBH_OK;
+  return USBH_MSC_FinishRdWr(phost, MSC_Handle, lun, length, status);
 }
 
 /**
@@ -824,33 +967,37 @@ USBH_StatusTypeDef USBH_MSC_Write(USBH_HandleTypeDef *phost,
                                   uint8_t *pbuf,
                                   uint32_t length)
 {
-  uint32_t timeout;
-  MSC_HandleTypeDef *MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClass->pData;
+  USBH_StatusTypeDef status;
+  MSC_HandleTypeDef *MSC_Handle;
 
-  if ((phost->device.is_connected == 0U) ||
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  MSC_Handle = (MSC_HandleTypeDef *) phost->pActiveClassData;
+
+  if (lun >= MSC_Handle->max_lun)
+  {
+    return USBH_FAIL;
+  }
+
+  if ((phost->device.PortEnabled == 0U) ||
       (phost->gState != HOST_CLASS) ||
-      (MSC_Handle->unit[lun].state != MSC_IDLE))
+      (MSC_Handle->unit[lun].state != MSC_IDLE) ||
+      (MSC_Handle->hbot.cmd_state != BOT_CMD_SEND) ||
+      (MSC_Handle->hbot.state != BOT_SEND_CBW))
   {
     return  USBH_FAIL;
   }
 
-  MSC_Handle->state = MSC_WRITE;
+  /* Store the current lun */
+  MSC_Handle->current_lun = lun;
   MSC_Handle->unit[lun].state = MSC_WRITE;
-  MSC_Handle->rw_lun = lun;
 
-  (void)USBH_MSC_SCSI_Write(phost, lun, address, pbuf, length);
+  status = USBH_MSC_SCSI_Write(phost, lun, address, pbuf, length);
 
-  timeout = phost->Timer;
-  while (USBH_MSC_RdWrProcess(phost, lun) == USBH_BUSY)
-  {
-    if (((phost->Timer - timeout) > (10000U * length)) || (phost->device.is_connected == 0U))
-    {
-      MSC_Handle->state = MSC_IDLE;
-      return USBH_FAIL;
-    }
-  }
-  MSC_Handle->state = MSC_IDLE;
-  return USBH_OK;
+  return USBH_MSC_FinishRdWr(phost, MSC_Handle, lun, length, status);
 }
 
 /**
@@ -872,4 +1019,3 @@ USBH_StatusTypeDef USBH_MSC_Write(USBH_HandleTypeDef *phost,
 /**
   * @}
   */
-

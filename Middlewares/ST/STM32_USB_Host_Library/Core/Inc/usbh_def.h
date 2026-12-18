@@ -185,6 +185,10 @@ extern "C" {
 #define USBH_MAX_PIPES_NBR                                 16U
 #endif /* USBH_MAX_PIPES_NBR */
 
+#ifndef USBH_NAK_SOF_COUNT
+#define USBH_NAK_SOF_COUNT                                 0x01U
+#endif /* USBH_NAK_SOF_COUNT */
+
 #define USBH_DEVICE_ADDRESS_DEFAULT                        0x00U
 #define USBH_DEVICE_ADDRESS                                0x01U
 
@@ -192,7 +196,7 @@ extern "C" {
 
 #if (USBH_USE_OS == 1U)
 #define MSGQUEUE_OBJECTS                                   0x10U
-#endif
+#endif /* (USBH_USE_OS == 1U) */
 
 
 /**
@@ -399,7 +403,8 @@ typedef enum
   USBH_URB_NOTREADY,
   USBH_URB_NYET,
   USBH_URB_ERROR,
-  USBH_URB_STALL
+  USBH_URB_STALL,
+  USBH_URB_NAK_WAIT
 } USBH_URBStateTypeDef;
 
 typedef enum
@@ -439,7 +444,7 @@ typedef struct
   __IO uint8_t                      is_connected;
   __IO uint8_t                      is_disconnected;
   __IO uint8_t                      is_ReEnumerated;
-  uint8_t                           PortEnabled;
+  __IO uint8_t                      PortEnabled;
   uint8_t                           current_interface;
   USBH_DevDescTypeDef               DevDesc;
   USBH_CfgDescTypeDef               CfgDesc;
@@ -473,10 +478,15 @@ typedef struct _USBH_HandleTypeDef
   uint32_t              ClassNumber;
   uint32_t              Pipes[16];
   __IO uint32_t         Timer;
+#if defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U)
+  uint32_t              NakTimer;
+  uint32_t              NakTimeout;
+#endif /* defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U) */
   uint32_t              Timeout;
   uint8_t               id;
   void                 *pData;
   void (* pUser)(struct _USBH_HandleTypeDef *pHandle, uint8_t id);
+  void                 *pActiveClassData;
 
 #if (USBH_USE_OS == 1U)
 #if osCMSIS < 0x20000
@@ -487,7 +497,7 @@ typedef struct _USBH_HandleTypeDef
   osThreadId_t          thread;
 #endif
   uint32_t              os_msg;
-#endif
+#endif /* (USBH_USE_OS == 1U) */
 
 } USBH_HandleTypeDef;
 
@@ -499,6 +509,34 @@ typedef struct _USBH_HandleTypeDef
 #ifndef __packed
 #define __packed __attribute__((__packed__))
 #endif /* __packed */
+#endif /* __GNUC__ */
+
+/* Macro to get variable aligned on 4-bytes, for __ICCARM__ the directive "#pragma data_alignment=4" must be used instead */
+#if defined (__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050) /* ARM Compiler V6 */
+#ifndef __ALIGN_BEGIN
+#define __ALIGN_BEGIN
+#endif
+#ifndef __ALIGN_END
+#define __ALIGN_END      __attribute__ ((aligned (4)))
+#endif
+#elif defined ( __GNUC__ ) && !defined (__CC_ARM) /* GNU Compiler */
+#ifndef __ALIGN_END
+#define __ALIGN_END    __attribute__ ((aligned (4)))
+#endif /* __ALIGN_END */
+#ifndef __ALIGN_BEGIN
+#define __ALIGN_BEGIN
+#endif /* __ALIGN_BEGIN */
+#else
+#ifndef __ALIGN_END
+#define __ALIGN_END
+#endif /* __ALIGN_END */
+#ifndef __ALIGN_BEGIN
+#if defined   (__CC_ARM)      /* ARM Compiler V5*/
+#define __ALIGN_BEGIN    __align(4)
+#elif defined (__ICCARM__)    /* IAR Compiler */
+#define __ALIGN_BEGIN
+#endif /* __CC_ARM */
+#endif /* __ALIGN_BEGIN */
 #endif /* __GNUC__ */
 
 #ifdef __cplusplus
