@@ -336,6 +336,12 @@ USBH_StatusTypeDef USBH_SelectInterface(USBH_HandleTypeDef *phost, uint8_t inter
   */
 uint8_t USBH_GetActiveClass(USBH_HandleTypeDef *phost)
 {
+  /* OpenWare: the active class need not be the class of the first interface */
+  if (phost->pActiveClass != NULL)
+  {
+    return phost->pActiveClass->ClassCode;
+  }
+
   return (phost->device.CfgDesc.Itf_Desc[0].bInterfaceClass);
 }
 
@@ -677,12 +683,18 @@ USBH_StatusTypeDef USBH_Process(USBH_HandleTypeDef *phost)
       {
         phost->pActiveClass = NULL;
 
-        for (idx = 0U; idx < phost->ClassNumber; idx++)
+        /* OpenWare: match the registered classes against all interfaces of the
+           device, not only the first one, so that composite devices (e.g. with
+           a vendor or HID interface before the audio/MIDI interfaces) are found */
+        for (idx = 0U; (idx < phost->ClassNumber) && (phost->pActiveClass == NULL); idx++)
         {
-          if (phost->pClass[idx]->ClassCode == phost->device.CfgDesc.Itf_Desc[0].bInterfaceClass)
+          for (uint8_t if_ix = 0U; if_ix < USBH_MAX_NUM_INTERFACES; if_ix++)
           {
-            phost->pActiveClass = phost->pClass[idx];
-            break;
+            if (phost->pClass[idx]->ClassCode == phost->device.CfgDesc.Itf_Desc[if_ix].bInterfaceClass)
+            {
+              phost->pActiveClass = phost->pClass[idx];
+              break;
+            }
           }
         }
 
