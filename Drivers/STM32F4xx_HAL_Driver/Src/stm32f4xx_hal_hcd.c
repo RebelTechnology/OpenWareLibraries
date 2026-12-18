@@ -617,6 +617,13 @@ void HAL_HCD_IRQHandler(HCD_HandleTypeDef *hhcd)
       HAL_HCD_SOF_Callback(hhcd);
 #endif /* USE_HAL_HCD_REGISTER_CALLBACKS */
 
+      /* OpenWare: re-enable the channel NAK interrupts that were masked in
+         HCD_HC_IN_IRQHandler(), so that NAKs are handled at most once per frame */
+      for (i = 0U; i < hhcd->Init.Host_channels; i++)
+      {
+        USBx_HC(i)->HCINTMSK |= USB_OTG_HCINT_NAK;
+      }
+
       __HAL_HCD_CLEAR_FLAG(hhcd, USB_OTG_GINTSTS_SOF);
     }
 
@@ -1719,6 +1726,11 @@ static void HCD_HC_IN_IRQHandler(HCD_HandleTypeDef *hhcd, uint8_t chnum)
     }
 
     __HAL_HCD_CLEAR_HC_INT(chnum, USB_OTG_HCINT_NAK);
+
+    /* OpenWare: mask the NAK interrupt of this channel until the next SOF.
+       A device that keeps NAKing a CTRL/BULK IN request otherwise causes a
+       halt/re-activate interrupt storm that starves the CPU. */
+    USBx_HC(chnum)->HCINTMSK &= ~USB_OTG_HCINT_NAK;
   }
   else
   {
