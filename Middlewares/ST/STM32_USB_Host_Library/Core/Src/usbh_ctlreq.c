@@ -590,7 +590,10 @@ static void USBH_ParseInterfaceDesc(USBH_InterfaceDescTypeDef *if_descriptor, ui
   if_descriptor->bDescriptorType    = *(uint8_t *)(buf + 1U);
   if_descriptor->bInterfaceNumber   = *(uint8_t *)(buf + 2U);
   if_descriptor->bAlternateSetting  = *(uint8_t *)(buf + 3U);
-  if_descriptor->bNumEndpoints      = *(uint8_t *)(buf + 4U);
+  /* OpenWare: only USBH_MAX_NUM_ENDPOINTS endpoints per interface are kept.
+     Clamp the count so that an interface with more endpoints is truncated
+     instead of making USBH_ParseCfgDesc() reject the whole configuration. */
+  if_descriptor->bNumEndpoints      = MIN(*(uint8_t *)(buf + 4U), (uint8_t)USBH_MAX_NUM_ENDPOINTS);
   if_descriptor->bInterfaceClass    = *(uint8_t *)(buf + 5U);
   if_descriptor->bInterfaceSubClass = *(uint8_t *)(buf + 6U);
   if_descriptor->bInterfaceProtocol = *(uint8_t *)(buf + 7U);
