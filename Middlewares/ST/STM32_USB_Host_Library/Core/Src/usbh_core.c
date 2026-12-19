@@ -105,7 +105,7 @@ USBH_StatusTypeDef USBH_Init(USBH_HandleTypeDef *phost,
   /* Check whether the USB Host handle is valid */
   if (phost == NULL)
   {
-    USBH_ErrLog("Invalid Host handle");
+    USBH_ErrLog("USBH invalid handle");
     return USBH_FAIL;
   }
 
@@ -280,13 +280,13 @@ USBH_StatusTypeDef USBH_RegisterClass(USBH_HandleTypeDef *phost, USBH_ClassTypeD
     }
     else
     {
-      USBH_ErrLog("Max Class Number reached");
+      USBH_ErrLog("USBH too many classes");
       status = USBH_FAIL;
     }
   }
   else
   {
-    USBH_ErrLog("Invalid Class handle");
+    USBH_ErrLog("USBH invalid class");
     status = USBH_FAIL;
   }
 
@@ -319,7 +319,7 @@ USBH_StatusTypeDef USBH_SelectInterface(USBH_HandleTypeDef *phost, uint8_t inter
   }
   else
   {
-    USBH_ErrLog("Cannot Select This Interface.");
+    USBH_ErrLog("USBH bad interface");
     status = USBH_FAIL;
   }
 
@@ -532,7 +532,7 @@ USBH_StatusTypeDef USBH_Process(USBH_HandleTypeDef *phost)
           if (phost->device.RstCnt > 3U)
           {
             /* Buggy Device can't complete reset */
-            USBH_ErrLog("USB Reset Failed, Please unplug the Device.");
+            USBH_ErrLog("USBH reset failed");
             phost->gState = HOST_ABORT_STATE;
           }
           else
@@ -711,7 +711,7 @@ USBH_StatusTypeDef USBH_Process(USBH_HandleTypeDef *phost)
           else
           {
             phost->gState = HOST_ABORT_STATE;
-            USBH_ErrLog("Device not supporting %s class.", phost->pActiveClass->Name);
+            USBH_ErrLog("USBH class mismatch");
 
             /* Release what the failed Init allocated, then unselect the class
                so that it is not de-initialized again on disconnection */
@@ -725,7 +725,7 @@ USBH_StatusTypeDef USBH_Process(USBH_HandleTypeDef *phost)
         else
         {
           phost->gState = HOST_ABORT_STATE;
-          USBH_ErrLog("No registered class for this device.");
+          USBH_ErrLog("USBH no class driver");
         }
       }
 
@@ -747,7 +747,7 @@ USBH_StatusTypeDef USBH_Process(USBH_HandleTypeDef *phost)
         else if (status == USBH_FAIL)
         {
           phost->gState = HOST_ABORT_STATE;
-          USBH_ErrLog("Device not responding Please Unplug.");
+          USBH_ErrLog("USBH class init fail");
         }
         else
         {
@@ -757,7 +757,7 @@ USBH_StatusTypeDef USBH_Process(USBH_HandleTypeDef *phost)
       else
       {
         phost->gState = HOST_ABORT_STATE;
-        USBH_ErrLog("Invalid Class Driver.");
+        USBH_ErrLog("USBH invalid driver");
       }
 
 #if (USBH_USE_OS == 1U)
@@ -855,14 +855,14 @@ static USBH_StatusTypeDef USBH_HandleEnum(USBH_HandleTypeDef *phost)
         if (phost->device.EnumCnt > 3U)
         {
           /* Buggy Device can't complete get device desc request */
-          USBH_ErrLog("Control error, Device not Responding Please unplug the Device.");
+          USBH_ErrLog("USBH not responding");
           phost->gState = HOST_ABORT_STATE;
         }
         else
         {
           /* OpenWare: only report the failed request if we retry, so that the
-             final error message is "Device not Responding" */
-          USBH_ErrLog("Control error: Get Device Descriptor request failed");
+             final error message is "USBH not responding" */
+          USBH_ErrLog("USBH dev desc failed");
           /* free control pipes */
           (void)USBH_FreePipe(phost, phost->Control.pipe_out);
           (void)USBH_FreePipe(phost, phost->Control.pipe_in);
@@ -893,14 +893,14 @@ static USBH_StatusTypeDef USBH_HandleEnum(USBH_HandleTypeDef *phost)
         if (phost->device.EnumCnt > 3U)
         {
           /* Buggy Device can't complete get device desc request */
-          USBH_ErrLog("Control error, Device not Responding Please unplug the Device.");
+          USBH_ErrLog("USBH not responding");
           phost->gState = HOST_ABORT_STATE;
         }
         else
         {
           /* OpenWare: only report the failed request if we retry, so that the
-             final error message is "Device not Responding" */
-          USBH_ErrLog("Control error: Get Full Device Descriptor request failed");
+             final error message is "USBH not responding" */
+          USBH_ErrLog("USBH full desc failed");
           /* Free control pipes */
           (void)USBH_FreePipe(phost, phost->Control.pipe_out);
           (void)USBH_FreePipe(phost, phost->Control.pipe_in);
@@ -940,10 +940,10 @@ static USBH_StatusTypeDef USBH_HandleEnum(USBH_HandleTypeDef *phost)
       }
       else if (ReqStatus == USBH_NOT_SUPPORTED)
       {
-        USBH_ErrLog("Control error: Device Set Address request failed");
+        USBH_ErrLog("USBH set addr failed");
 
         /* Buggy Device can't complete get device desc request */
-        USBH_ErrLog("Control error, Device not Responding Please unplug the Device.");
+        USBH_ErrLog("USBH not responding");
         phost->gState = HOST_ABORT_STATE;
         phost->EnumState = ENUM_IDLE;
       }
@@ -962,12 +962,12 @@ static USBH_StatusTypeDef USBH_HandleEnum(USBH_HandleTypeDef *phost)
       }
       else if (ReqStatus == USBH_NOT_SUPPORTED)
       {
-        USBH_ErrLog("Control error: Get Device configuration descriptor request failed");
+        USBH_ErrLog("USBH cfg desc failed");
         phost->device.EnumCnt++;
         if (phost->device.EnumCnt > 3U)
         {
           /* Buggy Device can't complete get device desc request */
-          USBH_ErrLog("Control error, Device not Responding Please unplug the Device.");
+          USBH_ErrLog("USBH not responding");
           phost->gState = HOST_ABORT_STATE;
         }
         else
@@ -996,12 +996,12 @@ static USBH_StatusTypeDef USBH_HandleEnum(USBH_HandleTypeDef *phost)
       }
       else if (ReqStatus == USBH_NOT_SUPPORTED)
       {
-        USBH_ErrLog("Control error: Get Device configuration descriptor request failed");
+        USBH_ErrLog("USBH cfg desc failed");
         phost->device.EnumCnt++;
         if (phost->device.EnumCnt > 3U)
         {
           /* Buggy Device can't complete get device desc request */
-          USBH_ErrLog("Control error, Device not Responding Please unplug the Device.");
+          USBH_ErrLog("USBH not responding");
           phost->gState = HOST_ABORT_STATE;
         }
         else
