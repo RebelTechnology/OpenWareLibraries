@@ -130,6 +130,7 @@ USBH_StatusTypeDef USBH_Get_CfgDesc(USBH_HandleTypeDef *phost, uint16_t length)
 {
   USBH_StatusTypeDef status;
   uint8_t *pData = phost->device.CfgDesc_Raw;
+  uint32_t xfer_size;
 
   if (length > sizeof(phost->device.CfgDesc_Raw))
   {
@@ -142,6 +143,14 @@ USBH_StatusTypeDef USBH_Get_CfgDesc(USBH_HandleTypeDef *phost, uint16_t length)
 
   if (status == USBH_OK)
   {
+    /* The device may return less data than requested: parse only the received bytes */
+    xfer_size = USBH_LL_GetLastXferSize(phost, phost->Control.pipe_in);
+
+    if (xfer_size < length)
+    {
+      length = (uint16_t)xfer_size;
+    }
+
     /* Commands successfully sent and Response Received  */
     status = USBH_ParseCfgDesc(phost, pData, length);
   }
@@ -405,13 +414,13 @@ static USBH_StatusTypeDef USBH_ParseDevDesc(USBH_HandleTypeDef *phost, uint8_t *
   {
     /* For 1st time after device connection, Host may issue only 8 bytes for
     Device Descriptor Length  */
-    dev_desc->idVendor           = LE16(buf +  8);
-    dev_desc->idProduct          = LE16(buf + 10);
-    dev_desc->bcdDevice          = LE16(buf + 12);
-    dev_desc->iManufacturer      = *(uint8_t *)(buf + 14);
-    dev_desc->iProduct           = *(uint8_t *)(buf + 15);
-    dev_desc->iSerialNumber      = *(uint8_t *)(buf + 16);
-    dev_desc->bNumConfigurations = *(uint8_t *)(buf + 17);
+    dev_desc->idVendor           = LE16(buf +  8U);
+    dev_desc->idProduct          = LE16(buf + 10U);
+    dev_desc->bcdDevice          = LE16(buf + 12U);
+    dev_desc->iManufacturer      = *(uint8_t *)(buf + 14U);
+    dev_desc->iProduct           = *(uint8_t *)(buf + 15U);
+    dev_desc->iSerialNumber      = *(uint8_t *)(buf + 16U);
+    dev_desc->bNumConfigurations = *(uint8_t *)(buf + 17U);
   }
 
   return status;
@@ -434,6 +443,8 @@ static USBH_StatusTypeDef USBH_ParseCfgDesc(USBH_HandleTypeDef *phost, uint8_t *
   USBH_EpDescTypeDef           *pep;
   USBH_DescHeader_t            *pdesc;
   uint16_t                     ptr;
+  uint16_t                     total_length;
+  uint32_t                     offset;
   uint8_t                      if_ix = 0U;
   uint8_t                      ep_ix = 0U;
 
@@ -442,32 +453,50 @@ static USBH_StatusTypeDef USBH_ParseCfgDesc(USBH_HandleTypeDef *phost, uint8_t *
     return USBH_FAIL;
   }
 
+  /* The configuration descriptor itself must have been fully received */
+  if (length < USB_CONFIGURATION_DESC_SIZE)
+  {
+    return USBH_NOT_SUPPORTED;
+  }
+
   pdesc = (USBH_DescHeader_t *)(void *)buf;
 
-  /* Parse configuration descriptor */
-  cfg_desc->bLength             = *(uint8_t *)(buf + 0);
-  cfg_desc->bDescriptorType     = *(uint8_t *)(buf + 1);
-  cfg_desc->wTotalLength        = MIN(((uint16_t) LE16(buf + 2)), ((uint16_t)USBH_MAX_SIZE_CONFIGURATION));
-  cfg_desc->bNumInterfaces      = *(uint8_t *)(buf + 4);
-  cfg_desc->bConfigurationValue = *(uint8_t *)(buf + 5);
-  cfg_desc->iConfiguration      = *(uint8_t *)(buf + 6);
-  cfg_desc->bmAttributes        = *(uint8_t *)(buf + 7);
-  cfg_desc->bMaxPower           = *(uint8_t *)(buf + 8);
-
   /* Make sure that the Configuration descriptor's bLength is equal to USB_CONFIGURATION_DESC_SIZE */
-  if (cfg_desc->bLength != USB_CONFIGURATION_DESC_SIZE)
+  if (pdesc->bLength != USB_CONFIGURATION_DESC_SIZE)
   {
-    cfg_desc->bLength = USB_CONFIGURATION_DESC_SIZE;
+    pdesc->bLength = USB_CONFIGURATION_DESC_SIZE;
   }
+
+  /* Parse configuration descriptor */
+  cfg_desc->bLength             = *(uint8_t *)(buf + 0U);
+  cfg_desc->bDescriptorType     = *(uint8_t *)(buf + 1U);
+  cfg_desc->wTotalLength        = MIN(((uint16_t) LE16(buf + 2U)), ((uint16_t)USBH_MAX_SIZE_CONFIGURATION));
+  cfg_desc->bNumInterfaces      = *(uint8_t *)(buf + 4U);
+  cfg_desc->bConfigurationValue = *(uint8_t *)(buf + 5U);
+  cfg_desc->iConfiguration      = *(uint8_t *)(buf + 6U);
+  cfg_desc->bmAttributes        = *(uint8_t *)(buf + 7U);
+  cfg_desc->bMaxPower           = *(uint8_t *)(buf + 8U);
 
   if (length > USB_CONFIGURATION_DESC_SIZE)
   {
+    /* Never walk beyond the bytes received from the device */
+    total_length = MIN(cfg_desc->wTotalLength, length);
     ptr = USB_LEN_CFG_DESC;
     pif = (USBH_InterfaceDescTypeDef *)NULL;
 
-    while ((if_ix < USBH_MAX_NUM_INTERFACES) && (ptr < cfg_desc->wTotalLength))
+    while ((if_ix < USBH_MAX_NUM_INTERFACES) && (ptr < total_length))
     {
       pdesc = USBH_GetNextDesc((uint8_t *)(void *)pdesc, &ptr);
+      offset = (uint32_t)((uint8_t *)(void *)pdesc - buf);
+
+      /* Stop at the first descriptor that is not entirely available */
+      if (((offset + USB_LEN_DESC_HDR) > total_length) ||
+          ((pdesc->bDescriptorType == USB_DESC_TYPE_INTERFACE) &&
+           ((offset + USB_INTERFACE_DESC_SIZE) > total_length)))
+      {
+        break;
+      }
+
       if (pdesc->bDescriptorType == USB_DESC_TYPE_INTERFACE)
       {
         /* Make sure that the interface descriptor's bLength is equal to USB_INTERFACE_DESC_SIZE */
@@ -482,16 +511,24 @@ static USBH_StatusTypeDef USBH_ParseCfgDesc(USBH_HandleTypeDef *phost, uint8_t *
         ep_ix = 0U;
         pep = (USBH_EpDescTypeDef *)NULL;
 
-        while ((ep_ix < pif->bNumEndpoints) && (ptr < cfg_desc->wTotalLength))
+        while ((ep_ix < USBH_MAX_NUM_ENDPOINTS) && (ep_ix < pif->bNumEndpoints) && (ptr < total_length))
         {
           pdesc = USBH_GetNextDesc((uint8_t *)(void *)pdesc, &ptr);
+          offset = (uint32_t)((uint8_t *)(void *)pdesc - buf);
+
+          /* Stop at the first descriptor that is not entirely available */
+          if (((offset + USB_LEN_DESC_HDR) > total_length) ||
+              ((pdesc->bDescriptorType == USB_DESC_TYPE_ENDPOINT) &&
+               ((offset + USB_ENDPOINT_DESC_SIZE) > total_length)))
+          {
+            break;
+          }
 
           if (pdesc->bDescriptorType == USB_DESC_TYPE_ENDPOINT)
           {
             /* Check if the endpoint is appartening to an audio streaming interface */
-	    // https://github.com/STMicroelectronics/stm32_mw_usb_host/issues/11
-            if ((pif->bInterfaceClass == 0x01U) && ((pif->bInterfaceSubClass == 0x02U) || (pif->bInterfaceSubClass == 0x03U)))
-            /* if ((pif->bInterfaceClass == 0x01U) && (pif->bInterfaceSubClass == 0x02U)) */
+            if ((pif->bInterfaceClass == 0x01U) &&
+                ((pif->bInterfaceSubClass == 0x02U) || (pif->bInterfaceSubClass == 0x03U)))
             {
               /* Check if it is supporting the USB AUDIO 01 class specification */
               if ((pif->bInterfaceProtocol == 0x00U) && (pdesc->bLength != 0x09U))
@@ -508,7 +545,12 @@ static USBH_StatusTypeDef USBH_ParseCfgDesc(USBH_HandleTypeDef *phost, uint8_t *
 
             pep = &cfg_desc->Itf_Desc[if_ix].Ep_Desc[ep_ix];
 
-            status = USBH_ParseEPDesc(phost, pep, (uint8_t *)(void *)pdesc);
+            /* A rejected endpoint is not kept and makes the configuration not supported */
+            if (USBH_ParseEPDesc(phost, pep, (uint8_t *)(void *)pdesc) != USBH_OK)
+            {
+              (void)USBH_memset(pep, 0, sizeof(USBH_EpDescTypeDef));
+              return USBH_NOT_SUPPORTED;
+            }
 
             ep_ix++;
           }
@@ -548,9 +590,10 @@ static void USBH_ParseInterfaceDesc(USBH_InterfaceDescTypeDef *if_descriptor, ui
   if_descriptor->bDescriptorType    = *(uint8_t *)(buf + 1U);
   if_descriptor->bInterfaceNumber   = *(uint8_t *)(buf + 2U);
   if_descriptor->bAlternateSetting  = *(uint8_t *)(buf + 3U);
-  /* if_descriptor->bNumEndpoints      = *(uint8_t *)(buf + 4U); */
-  // https://github.com/STMicroelectronics/stm32_mw_usb_host/pull/4
-  if_descriptor->bNumEndpoints      = MIN(*(uint8_t *)(buf + 4), USBH_MAX_NUM_ENDPOINTS);
+  /* OpenWare: only USBH_MAX_NUM_ENDPOINTS endpoints per interface are kept.
+     Clamp the count so that an interface with more endpoints is truncated
+     instead of making USBH_ParseCfgDesc() reject the whole configuration. */
+  if_descriptor->bNumEndpoints      = MIN(*(uint8_t *)(buf + 4U), (uint8_t)USBH_MAX_NUM_ENDPOINTS);
   if_descriptor->bInterfaceClass    = *(uint8_t *)(buf + 5U);
   if_descriptor->bInterfaceSubClass = *(uint8_t *)(buf + 6U);
   if_descriptor->bInterfaceProtocol = *(uint8_t *)(buf + 7U);
@@ -625,12 +668,12 @@ static USBH_StatusTypeDef USBH_ParseEPDesc(USBH_HandleTypeDef *phost, USBH_EpDes
         status = USBH_NOT_SUPPORTED;
       }
     }
-    /* For full-speed isochronous endpoints, the value of bInterval must be in the range from 1 to 16.*/
+    /* For full-speed isochronous endpoints, wMaxPacketSize is at most 1023 and bInterval is 1 to 16. */
     else if ((ep_descriptor->bmAttributes & EP_TYPE_MSK) == EP_TYPE_ISOC)
     {
       if ((ep_descriptor->bInterval == 0U) ||
           (ep_descriptor->bInterval > 0x10U) ||
-          (ep_descriptor->wMaxPacketSize > 64U))
+          (ep_descriptor->wMaxPacketSize > 1023U))
       {
         status = USBH_NOT_SUPPORTED;
       }
@@ -703,6 +746,11 @@ static void USBH_ParseStringDesc(uint8_t *psrc, uint8_t *pdest, uint16_t length)
   {
     /* Make sure the Descriptor is String Type */
 
+    if (psrc[0] < 2U)
+    {
+      return;
+    }
+
     /* psrc[0] contains Size of Descriptor, subtract 2 to get the length of string */
     strlength = ((((uint16_t)psrc[0] - 2U) <= length) ? ((uint16_t)psrc[0] - 2U) : length);
 
@@ -730,10 +778,16 @@ static void USBH_ParseStringDesc(uint8_t *psrc, uint8_t *pdest, uint16_t length)
 USBH_DescHeader_t *USBH_GetNextDesc(uint8_t *pbuf, uint16_t *ptr)
 {
   USBH_DescHeader_t *pnext;
+  uint8_t bLength;
 
-  *ptr += ((USBH_DescHeader_t *)(void *)pbuf)->bLength;
-  pnext = (USBH_DescHeader_t *)(void *)((uint8_t *)(void *)pbuf + \
-                                        ((USBH_DescHeader_t *)(void *)pbuf)->bLength);
+  bLength = ((USBH_DescHeader_t *)(void *)pbuf)->bLength;
+  if (bLength < USB_LEN_DESC_HDR)
+  {
+    bLength = USB_LEN_DESC_HDR;
+  }
+
+  *ptr += bLength;
+  pnext = (USBH_DescHeader_t *)(void *)((uint8_t *)(void *)pbuf + bLength);
 
   return (pnext);
 }
@@ -766,13 +820,8 @@ USBH_StatusTypeDef USBH_CtlReq(USBH_HandleTypeDef *phost, uint8_t *buff,
       status = USBH_BUSY;
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     case CMD_WAIT:
@@ -792,14 +841,10 @@ USBH_StatusTypeDef USBH_CtlReq(USBH_HandleTypeDef *phost, uint8_t *buff,
       {
         /* .. */
       }
+
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     default:
@@ -870,13 +915,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
         }
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else
       {
@@ -885,13 +925,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
           phost->Control.state = CTRL_ERROR;
 
 #if (USBH_USE_OS == 1U)
-          phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-          (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-          (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+          USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
         }
       }
       break;
@@ -899,6 +934,11 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
     case CTRL_DATA_IN:
       /* Issue an IN token */
       phost->Control.timer = (uint16_t)phost->Timer;
+
+#if defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U)
+      phost->NakTimer = phost->Timer;
+#endif /* defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U) */
+
       (void)USBH_CtlReceiveData(phost, phost->Control.buff,
                                 phost->Control.length, phost->Control.pipe_in);
 
@@ -915,29 +955,34 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
         phost->Control.state = CTRL_STATUS_OUT;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
+#if defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U)
+      else if (URB_Status == USBH_URB_NAK_WAIT)
+      {
+        phost->Control.state = CTRL_DATA_IN_WAIT;
 
-      /* manage error cases*/
-      if (URB_Status == USBH_URB_STALL)
+        if ((phost->Timer - phost->NakTimer) > phost->NakTimeout)
+        {
+          phost->NakTimer = phost->Timer;
+          USBH_ActivatePipe(phost, phost->Control.pipe_in);
+        }
+
+#if (USBH_USE_OS == 1U)
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
+      }
+#endif /* defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U) */
+      /* manage error cases */
+      else if (URB_Status == USBH_URB_STALL)
       {
         /* In stall case, return to previous machine state*/
         status = USBH_NOT_SUPPORTED;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else
       {
@@ -947,13 +992,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
           phost->Control.state = CTRL_ERROR;
 
 #if (USBH_USE_OS == 1U)
-          phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-          (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-          (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+          USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
         }
       }
       break;
@@ -977,13 +1017,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
         phost->Control.state = CTRL_STATUS_IN;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
 
       /* handle error cases */
@@ -994,13 +1029,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
         status = USBH_NOT_SUPPORTED;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else if (URB_Status == USBH_URB_NOTREADY)
       {
@@ -1008,13 +1038,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
         phost->Control.state = CTRL_DATA_OUT;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else
       {
@@ -1025,13 +1050,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
           status = USBH_FAIL;
 
 #if (USBH_USE_OS == 1U)
-          phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-          (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-          (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+          USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
         }
       }
       break;
@@ -1039,6 +1059,10 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
     case CTRL_STATUS_IN:
       /* Send 0 bytes out packet */
       (void)USBH_CtlReceiveData(phost, NULL, 0U, phost->Control.pipe_in);
+
+#if defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U)
+      phost->NakTimer = phost->Timer;
+#endif  /* defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U) */
 
       phost->Control.timer = (uint16_t)phost->Timer;
       phost->Control.state = CTRL_STATUS_IN_WAIT;
@@ -1056,26 +1080,32 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
         status = USBH_OK;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
+#if defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U)
+      else if (URB_Status == USBH_URB_NAK_WAIT)
+      {
+        phost->Control.state = CTRL_STATUS_IN_WAIT;
+
+        if ((phost->Timer - phost->NakTimer) > phost->NakTimeout)
+        {
+          phost->NakTimer = phost->Timer;
+          USBH_ActivatePipe(phost, phost->Control.pipe_in);
+        }
+
+#if (USBH_USE_OS == 1U)
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
+      }
+#endif /* defined (USBH_IN_NAK_PROCESS) && (USBH_IN_NAK_PROCESS == 1U) */
       else if (URB_Status == USBH_URB_ERROR)
       {
         phost->Control.state = CTRL_ERROR;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else
       {
@@ -1085,13 +1115,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
           status = USBH_NOT_SUPPORTED;
 
 #if (USBH_USE_OS == 1U)
-          phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-          (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-          (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+          USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
         }
       }
       break;
@@ -1111,26 +1136,16 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
         phost->Control.state = CTRL_COMPLETE;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else if (URB_Status == USBH_URB_NOTREADY)
       {
         phost->Control.state = CTRL_STATUS_OUT;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       else
       {
@@ -1139,13 +1154,8 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
           phost->Control.state = CTRL_ERROR;
 
 #if (USBH_USE_OS == 1U)
-          phost->os_msg = (uint32_t)USBH_CONTROL_EVENT;
-#if (osCMSIS < 0x20000U)
-          (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-          (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+          USBH_OS_PutMessage(phost, USBH_CONTROL_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
         }
       }
       break;
@@ -1202,7 +1212,6 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
 /**
   * @}
   */
-
 
 
 

@@ -63,15 +63,20 @@ EndBSPDependencies */
   * @}
   */
 
-
 /** @defgroup USBH_AUDIO_CORE_Private_Defines
   * @{
   */
+/* Format type descriptor: 8-byte header followed by 3-byte sampling frequencies */
+#define AUDIO_FORMAT_TYPE_DESC_HDR_SIZE     8U
+/* Continuous sampling frequency: lower and upper bounds (tSamFreq[0..1]) */
+#define AUDIO_FORMAT_TYPE_DESC_CONT_SIZE    (AUDIO_FORMAT_TYPE_DESC_HDR_SIZE + 6U)
+/* A path from an input to an output terminal visits each unit at most once */
+#define AUDIO_MAX_PATH_UNITS                (AUDIO_MAX_NUM_FEATURE_UNIT + AUDIO_MAX_NUM_MIXER_UNIT + \
+                                             AUDIO_MAX_NUM_SELECTOR_UNIT + AUDIO_MAX_NUM_OUT_TERMINAL)
 
 /**
   * @}
   */
-
 
 /** @defgroup USBH_AUDIO_CORE_Private_Macros
   * @{
@@ -80,7 +85,6 @@ EndBSPDependencies */
   * @}
   */
 
-
 /** @defgroup USBH_AUDIO_CORE_Private_Variables
   * @{
   */
@@ -88,7 +92,6 @@ EndBSPDependencies */
 /**
   * @}
   */
-
 
 /** @defgroup USBH_AUDIO_CORE_Private_FunctionPrototypes
   * @{
@@ -112,10 +115,12 @@ static USBH_StatusTypeDef USBH_AUDIO_ParseCSDescriptors(USBH_HandleTypeDef *phos
 
 static USBH_StatusTypeDef USBH_AUDIO_BuildHeadphonePath(USBH_HandleTypeDef *phost);
 static USBH_StatusTypeDef USBH_AUDIO_BuildMicrophonePath(USBH_HandleTypeDef *phost);
+static uint8_t USBH_AUDIO_IsFeatureValid(const AUDIO_HandleTypeDef *AUDIO_Handle, uint8_t feature);
 
 static USBH_StatusTypeDef ParseCSDescriptors(AUDIO_ClassSpecificDescTypedef *class_desc,
                                              uint8_t ac_subclass,
                                              uint8_t *pdesc);
+static uint8_t USBH_AUDIO_IsCSDescComplete(const uint8_t *pdesc, uint32_t fixed, uint32_t sized_by, uint32_t trailing);
 
 static USBH_StatusTypeDef USBH_AUDIO_Transmit(USBH_HandleTypeDef *phost);
 
@@ -163,6 +168,7 @@ static USBH_StatusTypeDef AUDIO_SetVolume(USBH_HandleTypeDef *phost, uint8_t fea
 static USBH_StatusTypeDef USBH_AUDIO_InputStream(USBH_HandleTypeDef *phost);
 static USBH_StatusTypeDef USBH_AUDIO_OutputStream(USBH_HandleTypeDef *phost);
 static USBH_StatusTypeDef USBH_AUDIO_Control(USBH_HandleTypeDef *phost);
+static uint16_t USBH_AUDIO_GetControlXferLen(AUDIO_HandleTypeDef *AUDIO_Handle);
 static USBH_StatusTypeDef USBH_AUDIO_SetControlAttribute(USBH_HandleTypeDef *phost, uint8_t attrib);
 static uint32_t USBH_AUDIO_FindLinkedUnit(USBH_HandleTypeDef *phost, uint8_t UnitID);
 
@@ -208,8 +214,8 @@ static USBH_StatusTypeDef USBH_AUDIO_InterfaceInit(USBH_HandleTypeDef *phost)
     return USBH_FAIL;
   }
 
-  phost->pActiveClass->pData = (AUDIO_HandleTypeDef *)USBH_malloc(sizeof(AUDIO_HandleTypeDef));
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  phost->pActiveClassData = (AUDIO_HandleTypeDef *)USBH_malloc(sizeof(AUDIO_HandleTypeDef));
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   if (AUDIO_Handle == NULL)
   {
@@ -269,7 +275,10 @@ static USBH_StatusTypeDef USBH_AUDIO_InterfaceInit(USBH_HandleTypeDef *phost)
   }
 
   /* 3rd Step:  Find and Parse Audio interfaces */
-  (void)USBH_AUDIO_ParseCSDescriptors(phost);
+  if (USBH_AUDIO_ParseCSDescriptors(phost) != USBH_OK)
+  {
+    return USBH_FAIL;
+  }
 
 
   /* 4th Step:  Open the Audio streaming pipes*/
@@ -340,7 +349,7 @@ static USBH_StatusTypeDef USBH_AUDIO_InterfaceInit(USBH_HandleTypeDef *phost)
   */
 static USBH_StatusTypeDef USBH_AUDIO_InterfaceDeInit(USBH_HandleTypeDef *phost)
 {
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   if (AUDIO_Handle->microphone.Pipe != 0x00U)
   {
@@ -363,10 +372,10 @@ static USBH_StatusTypeDef USBH_AUDIO_InterfaceDeInit(USBH_HandleTypeDef *phost)
     AUDIO_Handle->control.Pipe = 0U;     /* Reset the pipe as Free */
   }
 
-  if ((phost->pActiveClass->pData) != 0U)
+  if ((phost->pActiveClassData) != 0U)
   {
-    USBH_free(phost->pActiveClass->pData);
-    phost->pActiveClass->pData = 0U;
+    USBH_free(phost->pActiveClassData);
+    phost->pActiveClassData = 0U;
   }
   return USBH_OK;
 }
@@ -381,7 +390,7 @@ static USBH_StatusTypeDef USBH_AUDIO_InterfaceDeInit(USBH_HandleTypeDef *phost)
   */
 static USBH_StatusTypeDef USBH_AUDIO_ClassRequest(USBH_HandleTypeDef *phost)
 {
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef status = USBH_BUSY;
   USBH_StatusTypeDef req_status = USBH_BUSY;
 
@@ -415,13 +424,8 @@ static USBH_StatusTypeDef USBH_AUDIO_ClassRequest(USBH_HandleTypeDef *phost)
         AUDIO_Handle->req_state = AUDIO_REQ_SET_DEFAULT_OUT_INTERFACE;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_URB_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_URB_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
 
@@ -456,17 +460,23 @@ static USBH_StatusTypeDef USBH_AUDIO_ClassRequest(USBH_HandleTypeDef *phost)
         AUDIO_Handle->cs_req_state = AUDIO_REQ_GET_VOLUME;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_URB_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_URB_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
 
     case AUDIO_REQ_CS_REQUESTS:
+      /* No feature unit was found for the playback path: nothing to query */
+      if (USBH_AUDIO_IsFeatureValid(AUDIO_Handle, AUDIO_Handle->headphone.asociated_feature) == 0U)
+      {
+        AUDIO_Handle->req_state = AUDIO_REQ_SET_IN_INTERFACE;
+
+#if (USBH_USE_OS == 1U)
+        USBH_OS_PutMessage(phost, USBH_URB_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
+        break;
+      }
+
       if (USBH_AUDIO_HandleCSRequest(phost) == USBH_OK)
       {
         AUDIO_Handle->req_state = AUDIO_REQ_SET_IN_INTERFACE;
@@ -499,13 +509,8 @@ static USBH_StatusTypeDef USBH_AUDIO_ClassRequest(USBH_HandleTypeDef *phost)
         AUDIO_Handle->req_state = AUDIO_REQ_SET_OUT_INTERFACE;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_URB_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_URB_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
     case AUDIO_REQ_SET_OUT_INTERFACE:
@@ -534,13 +539,8 @@ static USBH_StatusTypeDef USBH_AUDIO_ClassRequest(USBH_HandleTypeDef *phost)
         AUDIO_Handle->req_state = AUDIO_REQ_IDLE;
 
 #if (USBH_USE_OS == 1U)
-        phost->os_msg = (uint32_t)USBH_URB_EVENT;
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_URB_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
     case AUDIO_REQ_IDLE:
@@ -549,13 +549,8 @@ static USBH_StatusTypeDef USBH_AUDIO_ClassRequest(USBH_HandleTypeDef *phost)
       status  = USBH_OK;
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     default:
@@ -574,7 +569,7 @@ static USBH_StatusTypeDef USBH_AUDIO_ClassRequest(USBH_HandleTypeDef *phost)
 static USBH_StatusTypeDef USBH_AUDIO_CSRequest(USBH_HandleTypeDef *phost,
                                                uint8_t feature, uint8_t channel)
 {
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef status = USBH_BUSY;
   USBH_StatusTypeDef req_status = USBH_BUSY;
   uint16_t VolumeCtl, ResolutionCtl;
@@ -592,7 +587,7 @@ static USBH_StatusTypeDef USBH_AUDIO_CSRequest(USBH_HandleTypeDef *phost,
       if (req_status != USBH_BUSY)
       {
         AUDIO_Handle->cs_req_state = AUDIO_REQ_GET_MIN_VOLUME;
-        VolumeCtl = LE16(&(AUDIO_Handle->mem[0]));
+        VolumeCtl = LE16((uint8_t *)(void *)&AUDIO_Handle->mem[0]);
         AUDIO_Handle->headphone.attribute.volume = (uint32_t)VolumeCtl;
       }
       break;
@@ -607,7 +602,7 @@ static USBH_StatusTypeDef USBH_AUDIO_CSRequest(USBH_HandleTypeDef *phost,
       if (req_status != USBH_BUSY)
       {
         AUDIO_Handle->cs_req_state = AUDIO_REQ_GET_MAX_VOLUME;
-        VolumeCtl = LE16(&(AUDIO_Handle->mem[0]));
+        VolumeCtl = LE16((uint8_t *)(void *)&AUDIO_Handle->mem[0]);
         AUDIO_Handle->headphone.attribute.volumeMin = (uint32_t)VolumeCtl;
       }
       break;
@@ -622,7 +617,7 @@ static USBH_StatusTypeDef USBH_AUDIO_CSRequest(USBH_HandleTypeDef *phost,
       if (req_status != USBH_BUSY)
       {
         AUDIO_Handle->cs_req_state = AUDIO_REQ_GET_RESOLUTION;
-        VolumeCtl = LE16(&(AUDIO_Handle->mem[0]));
+        VolumeCtl = LE16((uint8_t *)(void *)&AUDIO_Handle->mem[0]);
         AUDIO_Handle->headphone.attribute.volumeMax = (uint32_t)VolumeCtl;
 
         if (AUDIO_Handle->headphone.attribute.volumeMax < AUDIO_Handle->headphone.attribute.volumeMin)
@@ -642,7 +637,7 @@ static USBH_StatusTypeDef USBH_AUDIO_CSRequest(USBH_HandleTypeDef *phost,
       if (req_status != USBH_BUSY)
       {
         AUDIO_Handle->cs_req_state = AUDIO_REQ_CS_IDLE;
-        ResolutionCtl = LE16(&AUDIO_Handle->mem[0]);
+        ResolutionCtl = LE16((uint8_t *)(void *)&AUDIO_Handle->mem[0]);
         AUDIO_Handle->headphone.attribute.resolution = (uint32_t)ResolutionCtl;
       }
       break;
@@ -670,7 +665,7 @@ static USBH_StatusTypeDef USBH_AUDIO_HandleCSRequest(USBH_HandleTypeDef *phost)
 
   USBH_StatusTypeDef status = USBH_BUSY;
   USBH_StatusTypeDef cs_status = USBH_BUSY;
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   cs_status = USBH_AUDIO_CSRequest(phost,
                                    AUDIO_Handle->temp_feature,
@@ -692,13 +687,8 @@ static USBH_StatusTypeDef USBH_AUDIO_HandleCSRequest(USBH_HandleTypeDef *phost)
     AUDIO_Handle->cs_req_state = AUDIO_REQ_GET_VOLUME;
 
 #if (USBH_USE_OS == 1U)
-    phost->os_msg = (uint32_t)USBH_URB_EVENT;
-#if (osCMSIS < 0x20000U)
-    (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-    (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+    USBH_OS_PutMessage(phost, USBH_URB_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
   }
 
   return status;
@@ -713,7 +703,7 @@ static USBH_StatusTypeDef USBH_AUDIO_HandleCSRequest(USBH_HandleTypeDef *phost)
 static USBH_StatusTypeDef USBH_AUDIO_Process(USBH_HandleTypeDef *phost)
 {
   USBH_StatusTypeDef status = USBH_BUSY;
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *)  phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *)  phost->pActiveClassData;
 
   if (AUDIO_Handle->headphone.supported == 1U)
   {
@@ -752,7 +742,7 @@ static USBH_StatusTypeDef USBH_AUDIO_FindAudioStreamingIN(USBH_HandleTypeDef *ph
   USBH_StatusTypeDef status = USBH_FAIL;
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   /* Look For AUDIOSTREAMING IN interface */
   alt_settings = 0U;
@@ -764,6 +754,11 @@ static USBH_StatusTypeDef USBH_AUDIO_FindAudioStreamingIN(USBH_HandleTypeDef *ph
       if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].bEndpointAddress & 0x80U) != 0U) &&
           (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].wMaxPacketSize > 0U))
       {
+        if (alt_settings >= AUDIO_MAX_AUDIO_STD_INTERFACE)
+        {
+          break;
+        }
+
         AUDIO_Handle->stream_in[alt_settings].Ep = phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].bEndpointAddress;
         AUDIO_Handle->stream_in[alt_settings].EpSize = phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].wMaxPacketSize;
         AUDIO_Handle->stream_in[alt_settings].interface = phost->device.CfgDesc.Itf_Desc[interface].bInterfaceNumber;
@@ -794,7 +789,7 @@ static USBH_StatusTypeDef USBH_AUDIO_FindAudioStreamingOUT(USBH_HandleTypeDef *p
   USBH_StatusTypeDef status = USBH_FAIL;
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   /* Look For AUDIOSTREAMING IN interface */
   alt_settings = 0U;
@@ -806,6 +801,11 @@ static USBH_StatusTypeDef USBH_AUDIO_FindAudioStreamingOUT(USBH_HandleTypeDef *p
       if (((phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].bEndpointAddress & 0x80U) == 0x00U) &&
           (phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].wMaxPacketSize > 0U))
       {
+        if (alt_settings >= AUDIO_MAX_AUDIO_STD_INTERFACE)
+        {
+          break;
+        }
+
         AUDIO_Handle->stream_out[alt_settings].Ep = phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].bEndpointAddress;
         AUDIO_Handle->stream_out[alt_settings].EpSize = phost->device.CfgDesc.Itf_Desc[interface].Ep_Desc[0].wMaxPacketSize;
         AUDIO_Handle->stream_out[alt_settings].interface = phost->device.CfgDesc.Itf_Desc[interface].bInterfaceNumber;
@@ -836,7 +836,7 @@ static USBH_StatusTypeDef USBH_AUDIO_FindHIDControl(USBH_HandleTypeDef *phost)
   USBH_StatusTypeDef status = USBH_FAIL;
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   /* Look For AUDIOCONTROL  interface */
   interface = USBH_FindInterface(phost, AC_CLASS, USB_SUBCLASS_AUDIOCONTROL, 0xFFU);
@@ -875,55 +875,94 @@ static USBH_StatusTypeDef USBH_AUDIO_ParseCSDescriptors(USBH_HandleTypeDef *phos
 {
   USBH_StatusTypeDef status = USBH_OK;
   USBH_DescHeader_t            *pdesc;
-  uint16_t                      ptr;
+  uint32_t                      offset;
+  uint32_t                      descriptor_length;
+  uint32_t                      total_length;
   uint8_t                       itf_index = 0U;
   uint8_t                       itf_number = 0U;
   uint8_t                       alt_setting;
   AUDIO_HandleTypeDef           *AUDIO_Handle;
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
-  pdesc   = (USBH_DescHeader_t *)(void *)(phost->device.CfgDesc_Raw);
-  ptr = USB_LEN_CFG_DESC;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
+  total_length = phost->device.CfgDesc.wTotalLength;
+  if (total_length > sizeof(phost->device.CfgDesc_Raw))
+  {
+    total_length = sizeof(phost->device.CfgDesc_Raw);
+  }
+  offset = USB_LEN_CFG_DESC;
 
   AUDIO_Handle->class_desc.FeatureUnitNum = 0U;
   AUDIO_Handle->class_desc.InputTerminalNum = 0U;
   AUDIO_Handle->class_desc.OutputTerminalNum = 0U;
   AUDIO_Handle->class_desc.ASNum = 0U;
 
-  while (ptr < phost->device.CfgDesc.wTotalLength)
+  while (offset < total_length)
   {
-    pdesc = USBH_GetNextDesc((uint8_t *)(void *)pdesc, &ptr);
-
-    switch (pdesc->bDescriptorType)
+    if ((total_length - offset) < USB_LEN_DESC_HDR)
     {
+      status = USBH_FAIL;
+      break;
+    }
 
-      case USB_DESC_TYPE_INTERFACE:
-        itf_number = *((uint8_t *)(void *)pdesc + 2U);
-        alt_setting = *((uint8_t *)(void *)pdesc + 3U);
-        itf_index = USBH_FindInterfaceIndex(phost, itf_number, alt_setting);
+    pdesc = (USBH_DescHeader_t *)(void *)(phost->device.CfgDesc_Raw + offset);
+    descriptor_length = pdesc->bLength;
+    if (descriptor_length < USB_LEN_DESC_HDR)
+    {
+      descriptor_length = USB_LEN_DESC_HDR;
+    }
+
+    if (descriptor_length > (total_length - offset))
+    {
+      status = USBH_FAIL;
+      break;
+    }
+
+    if (pdesc->bDescriptorType == USB_DESC_TYPE_INTERFACE)
+    {
+      if (descriptor_length < USB_INTERFACE_DESC_SIZE)
+      {
+        status = USBH_FAIL;
         break;
+      }
 
-      case USB_DESC_TYPE_CS_INTERFACE:
-        if (itf_number <= phost->device.CfgDesc.bNumInterfaces)
+      itf_number = *((uint8_t *)(void *)pdesc + 2U);
+      alt_setting = *((uint8_t *)(void *)pdesc + 3U);
+      itf_index = USBH_FindInterfaceIndex(phost, itf_number, alt_setting);
+    }
+    else if (pdesc->bDescriptorType == USB_DESC_TYPE_CS_INTERFACE)
+    {
+      if (descriptor_length < (USB_LEN_DESC_HDR + 1U))
+      {
+        status = USBH_FAIL;
+        break;
+      }
+
+      if (itf_number <= phost->device.CfgDesc.bNumInterfaces)
+      {
+        if ((itf_index == 0xFFU) || (itf_index >= USBH_MAX_NUM_INTERFACES)) /* No Valid Interface */
         {
-          if ((itf_index == 0xFFU) || (itf_index >= USBH_MAX_NUM_INTERFACES)) /* No Valid Interface */
+          /* Interface not retained in the parsed table: skip its descriptor, as before */
+          USBH_DbgLog("Cannot Find the audio interface index for %s class.", phost->pActiveClass->Name);
+        }
+        else if (phost->device.CfgDesc.Itf_Desc[itf_index].bInterfaceClass == AC_CLASS)
+        {
+          /* Other classes reuse the subclass and subtype numbers with different descriptor layouts */
+          if (ParseCSDescriptors(&AUDIO_Handle->class_desc,
+                                 phost->device.CfgDesc.Itf_Desc[itf_index].bInterfaceSubClass,
+                                 (uint8_t *)pdesc) != USBH_OK)
           {
-            USBH_DbgLog("Cannot Find the audio interface index for %s class.", phost->pActiveClass->Name);
             status = USBH_FAIL;
-          }
-          else
-          {
-
-            (void)ParseCSDescriptors(&AUDIO_Handle->class_desc,
-                                     phost->device.CfgDesc.Itf_Desc[itf_index].bInterfaceSubClass,
-                                     (uint8_t *)pdesc);
+            break;
           }
         }
-        break;
-
-      default:
-        break;
+        else
+        {
+          /* Class-specific descriptor of another class: not an audio entity */
+        }
+      }
     }
+
+    offset += descriptor_length;
   }
 
   return status;
@@ -938,6 +977,8 @@ static USBH_StatusTypeDef ParseCSDescriptors(AUDIO_ClassSpecificDescTypedef *cla
                                              uint8_t ac_subclass,
                                              uint8_t *pdesc)
 {
+  /* A descriptor is kept only when it holds every field read through its type: bLength already fits the
+     received configuration, so the later reads stay inside the descriptor */
   if (ac_subclass == USB_SUBCLASS_AUDIOCONTROL)
   {
     switch (pdesc[2])
@@ -947,23 +988,67 @@ static USBH_StatusTypeDef ParseCSDescriptors(AUDIO_ClassSpecificDescTypedef *cla
         break;
 
       case UAC_INPUT_TERMINAL:
-        class_desc->cs_desc.InputTerminalDesc[class_desc->InputTerminalNum++] = (AUDIO_ITDescTypeDef *)(void *)pdesc;
+        if (class_desc->InputTerminalNum < AUDIO_MAX_NUM_IN_TERMINAL)
+        {
+          if (USBH_AUDIO_IsCSDescComplete(pdesc, (uint32_t)sizeof(AUDIO_ITDescTypeDef), 0U, 0U) == 0U)
+          {
+            return USBH_FAIL;
+          }
+
+          class_desc->cs_desc.InputTerminalDesc[class_desc->InputTerminalNum++] = (AUDIO_ITDescTypeDef *)(void *)pdesc;
+        }
         break;
 
       case UAC_OUTPUT_TERMINAL:
-        class_desc->cs_desc.OutputTerminalDesc[class_desc->OutputTerminalNum++] = (AUDIO_OTDescTypeDef *)(void *)pdesc;
+        if (class_desc->OutputTerminalNum < AUDIO_MAX_NUM_OUT_TERMINAL)
+        {
+          if (USBH_AUDIO_IsCSDescComplete(pdesc, (uint32_t)sizeof(AUDIO_OTDescTypeDef), 0U, 0U) == 0U)
+          {
+            return USBH_FAIL;
+          }
+
+          class_desc->cs_desc.OutputTerminalDesc[class_desc->OutputTerminalNum++] = (AUDIO_OTDescTypeDef *)(void *)pdesc;
+        }
         break;
 
       case UAC_FEATURE_UNIT:
-        class_desc->cs_desc.FeatureUnitDesc[class_desc->FeatureUnitNum++] = (AUDIO_FeatureDescTypeDef *)(void *)pdesc;
+        if (class_desc->FeatureUnitNum < AUDIO_MAX_NUM_FEATURE_UNIT)
+        {
+          /* Fixed fields up to bControlSize, then bControlSize bytes of master controls and iFeature */
+          if (USBH_AUDIO_IsCSDescComplete(pdesc, 6U, 5U, 1U) == 0U)
+          {
+            return USBH_FAIL;
+          }
+
+          class_desc->cs_desc.FeatureUnitDesc[class_desc->FeatureUnitNum++] = (AUDIO_FeatureDescTypeDef *)(void *)pdesc;
+        }
         break;
 
       case UAC_SELECTOR_UNIT:
-        class_desc->cs_desc.SelectorUnitDesc[class_desc->SelectorUnitNum++] = (AUDIO_SelectorDescTypeDef *)(void *)pdesc;
+        if (class_desc->SelectorUnitNum < AUDIO_MAX_NUM_SELECTOR_UNIT)
+        {
+          /* Fixed fields up to bNrInPins, then one source ID per input pin and iSelector */
+          if (USBH_AUDIO_IsCSDescComplete(pdesc, 5U, 4U, 1U) == 0U)
+          {
+            return USBH_FAIL;
+          }
+
+          class_desc->cs_desc.SelectorUnitDesc[class_desc->SelectorUnitNum++] = (AUDIO_SelectorDescTypeDef *)(void *)pdesc;
+        }
         break;
 
       case UAC_MIXER_UNIT:
-        class_desc->cs_desc.MixerUnitDesc[class_desc->MixerUnitNum++] = (AUDIO_MixerDescTypeDef *)(void *)pdesc;
+        if (class_desc->MixerUnitNum < AUDIO_MAX_NUM_MIXER_UNIT)
+        {
+          /* Fixed fields up to bNrInPins, one source ID per input pin, then bNrChannels, wChannelConfig,
+             iChannelNames and iMixer */
+          if (USBH_AUDIO_IsCSDescComplete(pdesc, 5U, 4U, 5U) == 0U)
+          {
+            return USBH_FAIL;
+          }
+
+          class_desc->cs_desc.MixerUnitDesc[class_desc->MixerUnitNum++] = (AUDIO_MixerDescTypeDef *)(void *)pdesc;
+        }
         break;
 
       default:
@@ -977,10 +1062,26 @@ static USBH_StatusTypeDef ParseCSDescriptors(AUDIO_ClassSpecificDescTypedef *cla
       switch (pdesc[2])
       {
         case UAC_AS_GENERAL:
-          class_desc->as_desc[class_desc->ASNum].GeneralDesc = (AUDIO_ASGeneralDescTypeDef *)(void *)pdesc;
+          if (class_desc->ASNum < AUDIO_MAX_STREAMING_INTERFACE)
+          {
+            if (USBH_AUDIO_IsCSDescComplete(pdesc, (uint32_t)sizeof(AUDIO_ASGeneralDescTypeDef), 0U, 0U) == 0U)
+            {
+              return USBH_FAIL;
+            }
+
+            class_desc->as_desc[class_desc->ASNum].GeneralDesc = (AUDIO_ASGeneralDescTypeDef *)(void *)pdesc;
+          }
           break;
         case UAC_FORMAT_TYPE:
-          class_desc->as_desc[class_desc->ASNum++].FormatTypeDesc = (AUDIO_ASFormatTypeDescTypeDef *)(void *)pdesc;
+          if (class_desc->ASNum < AUDIO_MAX_STREAMING_INTERFACE)
+          {
+            if (USBH_AUDIO_IsCSDescComplete(pdesc, AUDIO_FORMAT_TYPE_DESC_HDR_SIZE, 0U, 0U) == 0U)
+            {
+              return USBH_FAIL;
+            }
+
+            class_desc->as_desc[class_desc->ASNum++].FormatTypeDesc = (AUDIO_ASFormatTypeDescTypeDef *)(void *)pdesc;
+          }
           break;
         default:
           break;
@@ -989,6 +1090,31 @@ static USBH_StatusTypeDef ParseCSDescriptors(AUDIO_ClassSpecificDescTypedef *cla
   }
 
   return USBH_OK;
+}
+
+/**
+  * @brief  Check that a class-specific descriptor holds its fixed fields and the array they size
+  * @param  pdesc: descriptor, its bLength fits the received configuration
+  * @param  fixed: length of the fixed fields, up to the byte that sizes the array when there is one
+  * @param  sized_by: index of the byte that gives the array length, 0 if the descriptor has no array
+  * @param  trailing: length of the fields that follow the array
+  * @retval 1 if the descriptor is complete, 0 if it is truncated
+  */
+static uint8_t USBH_AUDIO_IsCSDescComplete(const uint8_t *pdesc, uint32_t fixed, uint32_t sized_by, uint32_t trailing)
+{
+  uint32_t needed = fixed;
+
+  if ((uint32_t)pdesc[0] < fixed)
+  {
+    return 0U;
+  }
+
+  if (sized_by != 0U)
+  {
+    needed += (uint32_t)pdesc[sized_by] + trailing;
+  }
+
+  return ((uint32_t)pdesc[0] >= needed) ? 1U : 0U;
 }
 
 
@@ -1003,7 +1129,7 @@ static uint32_t USBH_AUDIO_FindLinkedUnit(USBH_HandleTypeDef *phost, uint8_t Uni
   uint8_t Index;
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   /* Find Feature Unit */
   for (Index = 0U; Index < AUDIO_Handle->class_desc.FeatureUnitNum; Index ++)
@@ -1064,10 +1190,11 @@ static USBH_StatusTypeDef USBH_AUDIO_BuildMicrophonePath(USBH_HandleTypeDef *pho
   uint8_t UnitID = 0U, Type, Index;
   uint32_t value;
   uint8_t terminalIndex;
+  uint8_t path_units = 0U;
   AUDIO_HandleTypeDef *AUDIO_Handle;
   USBH_StatusTypeDef ret = USBH_OK;
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   /*Find microphone IT*/
   for (terminalIndex = 0U; terminalIndex < AUDIO_Handle->class_desc.InputTerminalNum; terminalIndex++)
@@ -1082,6 +1209,13 @@ static USBH_StatusTypeDef USBH_AUDIO_BuildMicrophonePath(USBH_HandleTypeDef *pho
 
   do
   {
+    /* A longer path revisits a unit: the unit links form a loop */
+    if (path_units >= AUDIO_MAX_PATH_UNITS)
+    {
+      return USBH_FAIL;
+    }
+    path_units++;
+
     value = USBH_AUDIO_FindLinkedUnit(phost, UnitID);
 
     if (value == 0U)
@@ -1130,10 +1264,11 @@ static USBH_StatusTypeDef USBH_AUDIO_BuildHeadphonePath(USBH_HandleTypeDef *phos
   uint8_t UnitID = 0U, Type, Index;
   uint32_t value;
   uint8_t terminalIndex;
+  uint8_t path_units = 0U;
   AUDIO_HandleTypeDef *AUDIO_Handle;
   USBH_StatusTypeDef ret = USBH_OK;
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   /* Find association between audio streaming and microphone */
   for (terminalIndex = 0U; terminalIndex < AUDIO_Handle->class_desc.InputTerminalNum; terminalIndex++)
@@ -1148,7 +1283,9 @@ static USBH_StatusTypeDef USBH_AUDIO_BuildHeadphonePath(USBH_HandleTypeDef *phos
 
   for (Index = 0U; Index < AUDIO_Handle->class_desc.ASNum; Index++)
   {
-    if (AUDIO_Handle->class_desc.as_desc[Index].GeneralDesc->bTerminalLink == UnitID)
+    /* A streaming interface may provide a format type without a general descriptor */
+    if ((AUDIO_Handle->class_desc.as_desc[Index].GeneralDesc != NULL) &&
+        (AUDIO_Handle->class_desc.as_desc[Index].GeneralDesc->bTerminalLink == UnitID))
     {
       AUDIO_Handle->headphone.asociated_as = Index;
       break;
@@ -1157,6 +1294,13 @@ static USBH_StatusTypeDef USBH_AUDIO_BuildHeadphonePath(USBH_HandleTypeDef *phos
 
   do
   {
+    /* A longer path revisits a unit: the unit links form a loop */
+    if (path_units >= AUDIO_MAX_PATH_UNITS)
+    {
+      return USBH_FAIL;
+    }
+    path_units++;
+
     value = USBH_AUDIO_FindLinkedUnit(phost, UnitID);
 
     if (value == 0U)
@@ -1208,6 +1352,24 @@ static USBH_StatusTypeDef USBH_AUDIO_BuildHeadphonePath(USBH_HandleTypeDef *phos
 
 
 /**
+  * @brief  Check that a feature unit index refers to a parsed feature unit descriptor
+  * @param  AUDIO_Handle: Audio class handle
+  * @param  feature: feature unit index
+  * @retval 1 if the feature unit can be dereferenced, 0 otherwise
+  */
+static uint8_t USBH_AUDIO_IsFeatureValid(const AUDIO_HandleTypeDef *AUDIO_Handle, uint8_t feature)
+{
+  if ((feature < AUDIO_Handle->class_desc.FeatureUnitNum) &&
+      (feature < AUDIO_MAX_NUM_FEATURE_UNIT) &&
+      (AUDIO_Handle->class_desc.cs_desc.FeatureUnitDesc[feature] != NULL))
+  {
+    return 1U;
+  }
+
+  return 0U;
+}
+
+/**
   * @brief  Handle Set Cur request
   * @param  phost: Host handle
   * @param  subtype: subtype index
@@ -1227,8 +1389,13 @@ static USBH_StatusTypeDef USBH_AC_SetCur(USBH_HandleTypeDef *phost,
   uint16_t wValue = 0U, wIndex = 0U, wLength = 0U;
   uint8_t UnitID, InterfaceNum;
   AUDIO_HandleTypeDef *AUDIO_Handle;
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef ret = USBH_OK;
+
+  if ((subtype == UAC_FEATURE_UNIT) && (USBH_AUDIO_IsFeatureValid(AUDIO_Handle, feature) == 0U))
+  {
+    return USBH_FAIL;
+  }
 
   switch (subtype)
   {
@@ -1291,8 +1458,13 @@ static USBH_StatusTypeDef USBH_AC_GetCur(USBH_HandleTypeDef *phost,
   uint16_t wValue = 0U, wIndex = 0U, wLength = 0U;
   uint8_t UnitID = 0U, InterfaceNum = 0U;
   AUDIO_HandleTypeDef *AUDIO_Handle;
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef ret = USBH_OK;
+
+  if ((subtype == UAC_FEATURE_UNIT) && (USBH_AUDIO_IsFeatureValid(AUDIO_Handle, feature) == 0U))
+  {
+    return USBH_FAIL;
+  }
 
   switch (subtype)
   {
@@ -1364,8 +1536,13 @@ static USBH_StatusTypeDef USBH_AC_GetMax(USBH_HandleTypeDef *phost,
   uint16_t wValue = 0U, wIndex = 0U, wLength = 0U;
   uint8_t UnitID = 0U, InterfaceNum = 0U;
   AUDIO_HandleTypeDef *AUDIO_Handle;
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef ret = USBH_OK;
+
+  if ((subtype == UAC_FEATURE_UNIT) && (USBH_AUDIO_IsFeatureValid(AUDIO_Handle, feature) == 0U))
+  {
+    return USBH_FAIL;
+  }
 
   switch (subtype)
   {
@@ -1437,8 +1614,13 @@ static USBH_StatusTypeDef USBH_AC_GetRes(USBH_HandleTypeDef *phost,
   uint16_t wValue = 0U, wIndex = 0U, wLength = 0U;
   uint8_t UnitID = 0U, InterfaceNum = 0U;
   AUDIO_HandleTypeDef *AUDIO_Handle;
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef ret = USBH_OK;
+
+  if ((subtype == UAC_FEATURE_UNIT) && (USBH_AUDIO_IsFeatureValid(AUDIO_Handle, feature) == 0U))
+  {
+    return USBH_FAIL;
+  }
 
   switch (subtype)
   {
@@ -1510,8 +1692,13 @@ static USBH_StatusTypeDef USBH_AC_GetMin(USBH_HandleTypeDef *phost,
   uint16_t wValue = 0U, wIndex = 0U, wLength = 0U;
   uint8_t UnitID = 0U, InterfaceNum = 0U;
   AUDIO_HandleTypeDef *AUDIO_Handle;
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   USBH_StatusTypeDef ret = USBH_OK;
+
+  if ((subtype == UAC_FEATURE_UNIT) && (USBH_AUDIO_IsFeatureValid(AUDIO_Handle, feature) == 0U))
+  {
+    return USBH_FAIL;
+  }
 
   switch (subtype)
   {
@@ -1578,7 +1765,7 @@ static USBH_StatusTypeDef USBH_AUDIO_SetEndpointControls(USBH_HandleTypeDef *pho
 
   wValue = SAMPLING_FREQ_CONTROL << 8U;
   wIndex = Ep;
-  wLength = 3U; /*length of the frequency parameter*/
+  wLength = 3U; /* length of the frequency parameter */
 
   phost->Control.setup.b.bmRequestType = USB_H2D | USB_REQ_RECIPIENT_ENDPOINT | \
                                          USB_REQ_TYPE_CLASS;
@@ -1589,7 +1776,6 @@ static USBH_StatusTypeDef USBH_AUDIO_SetEndpointControls(USBH_HandleTypeDef *pho
   phost->Control.setup.b.wLength.w = wLength;
 
   return (USBH_CtlReq(phost, (uint8_t *)buff, wLength));
-
 }
 
 /**
@@ -1608,6 +1794,25 @@ static USBH_StatusTypeDef USBH_AUDIO_InputStream(USBH_HandleTypeDef *phost)
 }
 
 /**
+  * @brief  USBH_AUDIO_GetControlXferLen
+  *         Length of the control interrupt IN request: the endpoint size,
+  *         limited to the size of the mem buffer that receives the data
+  * @param  AUDIO_Handle: Audio handle
+  * @retval Length to request
+  */
+static uint16_t USBH_AUDIO_GetControlXferLen(AUDIO_HandleTypeDef *AUDIO_Handle)
+{
+  uint16_t len = AUDIO_Handle->control.EpSize;
+
+  if (len > sizeof(AUDIO_Handle->mem))
+  {
+    len = (uint16_t)sizeof(AUDIO_Handle->mem);
+  }
+
+  return len;
+}
+
+/**
   * @brief  Handle HID Control process
   * @param  phost: Host handle
   * @retval USBH Status
@@ -1615,7 +1820,7 @@ static USBH_StatusTypeDef USBH_AUDIO_InputStream(USBH_HandleTypeDef *phost)
 static USBH_StatusTypeDef USBH_AUDIO_Control(USBH_HandleTypeDef *phost)
 {
   USBH_StatusTypeDef status = USBH_BUSY;
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   uint16_t attribute  = 0U;
 
   switch (AUDIO_Handle->control_state)
@@ -1626,7 +1831,7 @@ static USBH_StatusTypeDef USBH_AUDIO_Control(USBH_HandleTypeDef *phost)
         AUDIO_Handle->control.timer = phost->Timer;
         (void)USBH_InterruptReceiveData(phost,
                                         (uint8_t *)(void *)(AUDIO_Handle->mem),
-                                        (uint8_t)AUDIO_Handle->control.EpSize,
+                                        USBH_AUDIO_GetControlXferLen(AUDIO_Handle),
                                         AUDIO_Handle->control.Pipe);
 
         AUDIO_Handle->temp_feature  = AUDIO_Handle->headphone.asociated_feature;
@@ -1639,7 +1844,7 @@ static USBH_StatusTypeDef USBH_AUDIO_Control(USBH_HandleTypeDef *phost)
     case AUDIO_CONTROL_CHANGE:
       if (USBH_LL_GetURBState(phost, AUDIO_Handle->control.Pipe) == USBH_URB_DONE)
       {
-        attribute = LE16(&AUDIO_Handle->mem[0]);
+        attribute = LE16((uint8_t *)(void *)&AUDIO_Handle->mem[0]);
         if (USBH_AUDIO_SetControlAttribute(phost, (uint8_t)attribute) == USBH_BUSY)
         {
           break;
@@ -1652,7 +1857,7 @@ static USBH_StatusTypeDef USBH_AUDIO_Control(USBH_HandleTypeDef *phost)
 
         (void)USBH_InterruptReceiveData(phost,
                                         (uint8_t *)(void *)(AUDIO_Handle->mem),
-                                        (uint8_t)AUDIO_Handle->control.EpSize,
+                                        USBH_AUDIO_GetControlXferLen(AUDIO_Handle),
                                         AUDIO_Handle->control.Pipe);
 
       }
@@ -1690,7 +1895,7 @@ static USBH_StatusTypeDef USBH_AUDIO_Control(USBH_HandleTypeDef *phost)
 static USBH_StatusTypeDef USBH_AUDIO_OutputStream(USBH_HandleTypeDef *phost)
 {
   USBH_StatusTypeDef status = USBH_BUSY;
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
   uint8_t *buff;
 
 
@@ -1698,8 +1903,20 @@ static USBH_StatusTypeDef USBH_AUDIO_OutputStream(USBH_HandleTypeDef *phost)
   {
     case AUDIO_PLAYBACK_INIT:
 
+      if ((AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc == NULL) ||
+          (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bLength < 8U))
+      {
+        return USBH_FAIL;
+      }
+
       if (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bSamFreqType == 0U)
       {
+        if (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bLength <
+            AUDIO_FORMAT_TYPE_DESC_CONT_SIZE)
+        {
+          return USBH_FAIL;
+        }
+
         AUDIO_Handle->play_state = AUDIO_PLAYBACK_SET_EP_FREQ;
       }
       else
@@ -1708,13 +1925,8 @@ static USBH_StatusTypeDef USBH_AUDIO_OutputStream(USBH_HandleTypeDef *phost)
       }
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_URB_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_URB_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     case AUDIO_PLAYBACK_SET_EP_FREQ:
@@ -1742,13 +1954,8 @@ static USBH_StatusTypeDef USBH_AUDIO_OutputStream(USBH_HandleTypeDef *phost)
       status = USBH_OK;
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       break;
 
     case AUDIO_PLAYBACK_PLAY:
@@ -1771,7 +1978,8 @@ static USBH_StatusTypeDef USBH_AUDIO_OutputStream(USBH_HandleTypeDef *phost)
 static USBH_StatusTypeDef USBH_AUDIO_Transmit(USBH_HandleTypeDef *phost)
 {
   USBH_StatusTypeDef status = USBH_BUSY;
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
+  uint32_t chunk;
 
   switch (AUDIO_Handle->processing_state)
   {
@@ -1781,28 +1989,26 @@ static USBH_StatusTypeDef USBH_AUDIO_Transmit(USBH_HandleTypeDef *phost)
       {
         AUDIO_Handle->headphone.timer = phost->Timer;
         AUDIO_Handle->processing_state = AUDIO_DATA_OUT;
+
+        /* Never read past the application buffer: the last frame may be partial */
+        chunk = MIN((uint32_t)AUDIO_Handle->headphone.frame_length, AUDIO_Handle->headphone.total_length);
+
         (void)USBH_IsocSendData(phost,
                                 AUDIO_Handle->headphone.buf,
-                                (uint32_t)AUDIO_Handle->headphone.frame_length,
+                                chunk,
                                 AUDIO_Handle->headphone.Pipe);
 
-        AUDIO_Handle->headphone.partial_ptr = AUDIO_Handle->headphone.frame_length;
-        AUDIO_Handle->headphone.global_ptr = AUDIO_Handle->headphone.frame_length;
-        AUDIO_Handle->headphone.cbuf = AUDIO_Handle->headphone.buf;
+        AUDIO_Handle->headphone.partial_ptr = chunk;
+        AUDIO_Handle->headphone.global_ptr = chunk;
+        /* The first frame is sent: continue with the next one */
+        AUDIO_Handle->headphone.cbuf = AUDIO_Handle->headphone.buf + chunk;
       }
       else
       {
-
 #if (USBH_USE_OS == 1U)
         osDelay(1);
-        phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-
-#if (osCMSIS < 0x20000U)
-        (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-        (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+        USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
       }
       break;
 
@@ -1817,16 +2023,21 @@ static USBH_StatusTypeDef USBH_AUDIO_Transmit(USBH_HandleTypeDef *phost)
           (void)USBH_AUDIO_Control(phost);
         }
 
-        if (AUDIO_Handle->headphone.global_ptr <= AUDIO_Handle->headphone.total_length)
+        /* global_ptr is the number of bytes already sent: send while data remains */
+        if (AUDIO_Handle->headphone.global_ptr < AUDIO_Handle->headphone.total_length)
         {
+          /* Send no more than what is left of the application data */
+          chunk = MIN((uint32_t)AUDIO_Handle->headphone.frame_length,
+                      AUDIO_Handle->headphone.total_length - AUDIO_Handle->headphone.global_ptr);
+
           (void)USBH_IsocSendData(phost,
                                   AUDIO_Handle->headphone.cbuf,
-                                  (uint32_t)AUDIO_Handle->headphone.frame_length,
+                                  chunk,
                                   AUDIO_Handle->headphone.Pipe);
 
-          AUDIO_Handle->headphone.cbuf += AUDIO_Handle->headphone.frame_length;
-          AUDIO_Handle->headphone.partial_ptr += AUDIO_Handle->headphone.frame_length;
-          AUDIO_Handle->headphone.global_ptr += AUDIO_Handle->headphone.frame_length;
+          AUDIO_Handle->headphone.cbuf += chunk;
+          AUDIO_Handle->headphone.partial_ptr += chunk;
+          AUDIO_Handle->headphone.global_ptr += chunk;
         }
         else
         {
@@ -1863,16 +2074,32 @@ USBH_StatusTypeDef USBH_AUDIO_SetFrequency(USBH_HandleTypeDef *phost,
   uint8_t              index;
   uint8_t              change_freq = FALSE;
   uint32_t             freq_min, freq_max;
+  uint32_t             slot_size;
+  uint32_t             frame_length;
+  uint32_t             frame_size;
+  AUDIO_ASFormatTypeDescTypeDef *format;
   uint8_t              num_supported_freq;
 
-  if (phost->gState == HOST_CLASS)
+  if ((phost->pActiveClass != NULL) && (phost->gState == HOST_CLASS))
   {
-    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
     if (AUDIO_Handle->play_state == AUDIO_PLAYBACK_IDLE)
     {
+      if ((AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc == NULL) ||
+          (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bLength < 8U))
+      {
+        return USBH_FAIL;
+      }
+
       if (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bSamFreqType == 0U)
       {
+        if (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bLength <
+            AUDIO_FORMAT_TYPE_DESC_CONT_SIZE)
+        {
+          return USBH_FAIL;
+        }
+
         freq_min = LE24(AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->tSamFreq[0]);
         freq_max = LE24(AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->tSamFreq[1]);
 
@@ -1884,6 +2111,11 @@ USBH_StatusTypeDef USBH_AUDIO_SetFrequency(USBH_HandleTypeDef *phost,
       else
       {
         num_supported_freq = (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bLength - 8U) / 3U;
+
+        if (num_supported_freq > AUDIO_MAX_SAMFREQ_NBR)
+        {
+          num_supported_freq = AUDIO_MAX_SAMFREQ_NBR;
+        }
 
         for (index = 0U; index < num_supported_freq; index++)
         {
@@ -1898,10 +2130,34 @@ USBH_StatusTypeDef USBH_AUDIO_SetFrequency(USBH_HandleTypeDef *phost,
 
       if (change_freq == TRUE)
       {
+        format = AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc;
+        slot_size = (uint32_t)format->bSubframeSize * (uint32_t)format->bNrChannels;
+
+        /* The packet follows the data that is played: a sample takes whole bytes (20 bits use 3 bytes) and a packet carries
+           whole audio frames */
+        frame_size = (uint32_t)NbrChannels * (((uint32_t)BitPerSample + 7U) / 8U);
+        frame_length = ((uint32_t)SampleRate * frame_size) / 1000U;
+
+        if (frame_size != 0U)
+        {
+          frame_length -= frame_length % frame_size;
+        }
+
+        if ((frame_size == 0U) || (slot_size == 0U) || (frame_length == 0U) || (frame_length > 0xFFFFU) ||
+            ((frame_length % slot_size) != 0U))
+        {
+          USBH_ErrLog("Audio packet size does not contain whole sample slots");
+          return USBH_NOT_SUPPORTED;
+        }
+
         AUDIO_Handle->headphone.frequency = SampleRate;
-        AUDIO_Handle->headphone.frame_length = (SampleRate * BitPerSample * NbrChannels) / 8000U;
+        AUDIO_Handle->headphone.frame_length = (uint16_t)frame_length;
         AUDIO_Handle->play_state = AUDIO_PLAYBACK_SET_EP;
         Status = USBH_OK;
+      }
+      else
+      {
+        USBH_ErrLog("Sample Rate not supported by the Audio Device");
       }
     }
   }
@@ -1913,35 +2169,61 @@ USBH_StatusTypeDef USBH_AUDIO_SetFrequency(USBH_HandleTypeDef *phost,
   *         Start playback process
   * @param  phost: Host handle
   * @param  buf: pointer to raw audio data
-  * @param  length: total length of the audio data
+  * @param  length: total length of the audio data; an incomplete last audio slot is not played
   * @retval USBH Status
   */
 USBH_StatusTypeDef USBH_AUDIO_Play(USBH_HandleTypeDef *phost, uint8_t *buf, uint32_t length)
 {
   USBH_StatusTypeDef Status = USBH_FAIL;
   AUDIO_HandleTypeDef *AUDIO_Handle;
+  uint32_t slot_size;
+  uint32_t play_length;
 
-  if (phost->gState == HOST_CLASS)
+  if ((phost->pActiveClass != NULL) && (phost->gState == HOST_CLASS))
   {
-    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
     if (AUDIO_Handle->play_state == AUDIO_PLAYBACK_IDLE)
     {
+      if ((buf == NULL) || (length == 0U))
+      {
+        return USBH_FAIL;
+      }
+
+      play_length = length;
+
+      /* Each isochronous packet must contain whole audio slots. */
+      if ((AUDIO_Handle->headphone.asociated_as < AUDIO_MAX_STREAMING_INTERFACE) &&
+          (AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc != NULL))
+      {
+        slot_size = (uint32_t)AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bSubframeSize *
+                    (uint32_t)AUDIO_Handle->class_desc.as_desc[AUDIO_Handle->headphone.asociated_as].FormatTypeDesc->bNrChannels;
+
+        if ((slot_size == 0U) || (AUDIO_Handle->headphone.frame_length == 0U) ||
+            ((AUDIO_Handle->headphone.frame_length % slot_size) != 0U))
+        {
+          return USBH_FAIL;
+        }
+
+        /* Drop an incomplete last slot: the length of a WAV file is not always a multiple of the slot size */
+        play_length -= play_length % slot_size;
+
+        if (play_length == 0U)
+        {
+          return USBH_FAIL;
+        }
+      }
+
       AUDIO_Handle->headphone.buf = buf;
-      AUDIO_Handle->headphone.total_length = length;
+      AUDIO_Handle->headphone.total_length = play_length;
       AUDIO_Handle->play_state = AUDIO_PLAYBACK_PLAY;
       AUDIO_Handle->control_state = AUDIO_CONTROL_INIT;
       AUDIO_Handle->processing_state = AUDIO_DATA_START_OUT;
       Status = USBH_OK;
 
 #if (USBH_USE_OS == 1U)
-      phost->os_msg = (uint32_t)USBH_CLASS_EVENT;
-#if (osCMSIS < 0x20000U)
-      (void)osMessagePut(phost->os_event, phost->os_msg, 0U);
-#else
-      (void)osMessageQueuePut(phost->os_event, &phost->os_msg, 0U, 0U);
-#endif
-#endif
+      USBH_OS_PutMessage(phost, USBH_CLASS_EVENT, 0U, 0U);
+#endif /* (USBH_USE_OS == 1U) */
     }
   }
   return Status;
@@ -1971,9 +2253,9 @@ USBH_StatusTypeDef USBH_AUDIO_Suspend(USBH_HandleTypeDef *phost)
   USBH_StatusTypeDef Status = USBH_FAIL;
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  if (phost->gState == HOST_CLASS)
+  if ((phost->pActiveClass != NULL) && (phost->gState == HOST_CLASS))
   {
-    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
     if (AUDIO_Handle->play_state == AUDIO_PLAYBACK_PLAY)
     {
@@ -1995,14 +2277,15 @@ USBH_StatusTypeDef USBH_AUDIO_Resume(USBH_HandleTypeDef *phost)
   USBH_StatusTypeDef Status = USBH_FAIL;
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  if (phost->gState == HOST_CLASS)
+  if ((phost->pActiveClass != NULL) && (phost->gState == HOST_CLASS))
   {
-    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
     if (AUDIO_Handle->play_state == AUDIO_PLAYBACK_IDLE)
     {
       AUDIO_Handle->control_state = AUDIO_CONTROL_INIT;
       AUDIO_Handle->play_state = AUDIO_PLAYBACK_PLAY;
+      Status = USBH_OK;
     }
   }
   return Status;
@@ -2017,9 +2300,9 @@ int32_t USBH_AUDIO_GetOutOffset(USBH_HandleTypeDef *phost)
 {
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  if (phost->gState == HOST_CLASS)
+  if ((phost->pActiveClass != NULL) && (phost->gState == HOST_CLASS))
   {
-    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
     if (AUDIO_Handle->play_state == AUDIO_PLAYBACK_PLAY)
     {
@@ -2041,9 +2324,9 @@ USBH_StatusTypeDef USBH_AUDIO_ChangeOutBuffer(USBH_HandleTypeDef *phost, uint8_t
   USBH_StatusTypeDef Status = USBH_FAIL;
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
-  if (phost->gState == HOST_CLASS)
+  if ((phost->pActiveClass != NULL) && (phost->gState == HOST_CLASS))
   {
-    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+    AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
     if (AUDIO_Handle->play_state == AUDIO_PLAYBACK_PLAY)
     {
@@ -2075,7 +2358,7 @@ static USBH_StatusTypeDef USBH_AUDIO_SetControlAttribute(USBH_HandleTypeDef *pho
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   switch (attrib)
   {
@@ -2135,13 +2418,19 @@ static USBH_StatusTypeDef USBH_AUDIO_SetControlAttribute(USBH_HandleTypeDef *pho
   */
 USBH_StatusTypeDef USBH_AUDIO_SetVolume(USBH_HandleTypeDef *phost, AUDIO_VolumeCtrlTypeDef volume_ctl)
 {
-  AUDIO_HandleTypeDef *AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_HandleTypeDef *AUDIO_Handle;
+
+  if (phost->pActiveClass == NULL)
+  {
+    return USBH_FAIL;
+  }
+
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   if ((volume_ctl == VOLUME_UP) || (volume_ctl == VOLUME_DOWN))
   {
     if (phost->gState == HOST_CLASS)
     {
-      AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
       if (AUDIO_Handle->play_state == AUDIO_PLAYBACK_PLAY)
       {
         AUDIO_Handle->control_state = (volume_ctl == VOLUME_UP) ? AUDIO_CONTROL_VOLUME_UP : AUDIO_CONTROL_VOLUME_DOWN;
@@ -2167,7 +2456,7 @@ static USBH_StatusTypeDef AUDIO_SetVolume(USBH_HandleTypeDef *phost, uint8_t fea
   AUDIO_HandleTypeDef *AUDIO_Handle;
 
 
-  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClass->pData;
+  AUDIO_Handle = (AUDIO_HandleTypeDef *) phost->pActiveClassData;
 
   AUDIO_Handle->mem[0] = volume;
 
@@ -2219,4 +2508,3 @@ __weak void USBH_AUDIO_BufferEmptyCallback(USBH_HandleTypeDef *phost)
 /**
   * @}
   */
-
