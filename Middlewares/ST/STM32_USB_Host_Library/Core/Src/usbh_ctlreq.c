@@ -99,7 +99,7 @@ USBH_StatusTypeDef USBH_Get_DevDesc(USBH_HandleTypeDef *phost, uint16_t length)
 
   if (length > sizeof(phost->device.Data))
   {
-    USBH_ErrLog("Control error: Get Device Descriptor failed, data buffer size issue");
+    USBH_ErrLog("USBH dev desc too big");
     return USBH_NOT_SUPPORTED;
   }
 
@@ -134,7 +134,7 @@ USBH_StatusTypeDef USBH_Get_CfgDesc(USBH_HandleTypeDef *phost, uint16_t length)
 
   if (length > sizeof(phost->device.CfgDesc_Raw))
   {
-    USBH_ErrLog("Control error: Get configuration Descriptor failed, data buffer size issue");
+    USBH_ErrLog("USBH cfg desc too big");
     return USBH_NOT_SUPPORTED;
   }
 
@@ -175,7 +175,7 @@ USBH_StatusTypeDef USBH_Get_StringDesc(USBH_HandleTypeDef *phost, uint8_t string
 
   if ((length > sizeof(phost->device.Data)) || (buff == NULL))
   {
-    USBH_ErrLog("Control error: Get String Descriptor failed, data buffer size issue");
+    USBH_ErrLog("USBH string too big");
     return USBH_NOT_SUPPORTED;
   }
 
@@ -1179,7 +1179,7 @@ static USBH_StatusTypeDef USBH_HandleControl(USBH_HandleTypeDef *phost)
       {
         phost->pUser(phost, HOST_USER_UNRECOVERED_ERROR);
         phost->Control.errorcount = 0U;
-        USBH_ErrLog("Control error: Device not responding");
+        USBH_ErrLog("USBH control timeout");
 
         /* Free control pipes */
         (void)USBH_FreePipe(phost, phost->Control.pipe_out);
